@@ -1,3 +1,5 @@
+import { numberedName, safeFileName } from './format.js';
+
 // Minimal ZIP writer: stored entries (no compression), UTF-8 names.
 // shortcut: no ZIP64, so the archive and each entry must stay under 4 GiB. The in-browser download budget is far below that.
 const ZIP_LIMIT = 0xffffffff;
@@ -26,11 +28,9 @@ async function blobCrc(blob) {
 function uniqueNames(names) {
   const used = new Set();
   return names.map((raw) => {
-    const clean = String(raw).replace(/[\\/:*?"<>|\0-\x1f]/g, '_').replace(/^\.+/, '_') || 'file';
-    const dot = clean.lastIndexOf('.');
-    const [base, ext] = dot > 0 ? [clean.slice(0, dot), clean.slice(dot)] : [clean, ''];
+    const clean = safeFileName(raw);
     let name = clean;
-    for (let n = 2; used.has(name.toLowerCase()); n++) name = `${base} (${n})${ext}`;
+    for (let n = 2; used.has(name.toLowerCase()); n++) name = numberedName(clean, n);
     used.add(name.toLowerCase());
     return name;
   });

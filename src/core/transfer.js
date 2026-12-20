@@ -30,6 +30,10 @@ export class TransferEngine extends EventBus {
     super();
     this._transfers = new Map();
     this._downloads = new Map();
+    // Last file traffic per connection: transfers waiting their turn stay alive while another one moves.
+    this._activity = new WeakMap();
+    this._sending = new WeakMap();
+    this._closing = null;
   }
 
   sendFile(peerId, file, connection) {
@@ -42,14 +46,45 @@ export class TransferEngine extends EventBus {
       return null;
     }
 
+    // Offers beyond the receiver's pending limit wait here, untimed, until earlier offers resolve.
+    transfer.waiting = true;
     this._transfers.set(id, transfer);
-    if (!this._send(transfer, MSG.FILE_OFFER, { name, size, type, format: FILE_FORMAT })) {
-      this._fail(transfer, 'Could not reach the receiving device.');
-      return null;
-    }
-    this._watch(transfer, OFFER_TIMEOUT, 'The file offer expired.');
     this.emit('transfer:queued', this._details(transfer));
-    return id;
+    this._offerNext(connection);
+    return this._transfers.has(id) ? id : null;
+  }
+
+  _offerNext(connection) {
+    if (this._closing === true || this._closing === connection) return;
+    const outgoing = [...this._transfers.values()].filter(item => item.connection === connection && item.direction === 'out');
+    let outstanding = outgoing.filter(item => item.queued && !item.waiting).length;
+    for (const transfer of outgoing) {
+      if (outstanding >= MAX_PENDING_OFFERS) return;
+      if (!transfer.waiting || this._transfers.get(transfer.id) !== transfer) continue;
+      transfer.waiting = false;
+      const { name, size, type } = transfer;
+      if (!this._send(transfer, MSG.FILE_OFFER, { name, size, type, format: FILE_FORMAT })) {
+        this._fail(transfer, 'Could not reach the receiving device.');
+        return;
+      }
+      outstanding++;
+      this._watch(transfer, OFFER_TIMEOUT, 'The file offer expired.');
+      this.emit('transfer:queued', this._details(transfer));
+    }
+  }
+
+  // One file at a time per connection: the channel is shared, so interleaving only delays every file.
+  _pumpSend(connection) {
+    if (this._sending.has(connection)) return;
+    const transfer = [...this._transfers.values()].find(item => item.connection === connection &&
+      item.direction === 'out' && !item.queued && !item.sent);
+    if (!transfer) return;
+    this._sending.set(connection, transfer);
+    void this._sendData(transfer).finally(() => {
+      transfer.sent = true;
+      this._sending.delete(connection);
+      this._pumpSend(connection);
+    });
   }
 
   handleFileOffer(peerId, payload, connection) {
@@ -79,20 +114,27 @@ export class TransferEngine extends EventBus {
     this.emit('transfer:offer', this._details(transfer));
   }
 
+  // writable: an open file stream, or an async function that opens one when the file's data starts arriving.
   acceptFile(id, writable) {
     const transfer = this._transfers.get(id);
+    const lazy = typeof writable === 'function';
     if (transfer?.direction !== 'in' || !transfer.queued) {
-      if (writable) void writable.abort().catch(() => {});
+      if (writable && !lazy) void writable.abort().catch(() => {});
       return;
     }
 
     if (writable) {
-      if ([...this._transfers.values()].filter(item => item.writable).length >= 4) {
-        void writable.abort().catch(() => {});
-        this.rejectFile(id, 'disk-busy');
-        return;
+      if (lazy) {
+        transfer.openWritable = writable;
+      } else {
+        if ([...this._transfers.values()].filter(item => item.writable && !item.openWritable).length >= 4) {
+          void writable.abort().catch(() => {});
+          this.rejectFile(id, 'disk-busy');
+          return;
+        }
+        transfer.writable = writable;
       }
-      transfer.writable = writable;
+      transfer.toDisk = true;
       transfer.received = 0;
     } else {
       if (transfer.size > MEMORY_FILE_SIZE) {
@@ -110,7 +152,7 @@ export class TransferEngine extends EventBus {
     }
     this._start(transfer);
     if (transfer.size === 0 && this._transfers.has(id)) {
-      if (writable) void this._flushDisk(transfer);
+      if (transfer.toDisk) void this._flushDisk(transfer);
       else this._finishDownload(transfer);
     }
   }
@@ -119,7 +161,7 @@ export class TransferEngine extends EventBus {
   memoryAvailable() {
     let reserved = 0;
     for (const item of this._transfers.values()) {
-      if (item.direction === 'in' && !item.queued && !item.writable) reserved += item.size;
+      if (item.direction === 'in' && !item.queued && !item.toDisk) reserved += item.size;
     }
     for (const download of this._downloads.values()) reserved += download.size;
     return MEMORY_FILE_SIZE - reserved;
@@ -146,7 +188,7 @@ export class TransferEngine extends EventBus {
     transfer.disk = disk === true;
     transfer.acknowledged = 0;
     this._start(transfer);
-    void this._sendData(transfer);
+    this._pumpSend(connection);
   }
 
   handleFileAck(id, connection, offset) {
@@ -155,12 +197,13 @@ export class TransferEngine extends EventBus {
         !Number.isSafeInteger(offset) || offset <= transfer.acknowledged || offset > transfer.bytes) return;
     transfer.acknowledged = offset;
     transfer.lastActivity = Date.now();
+    this._activity.set(connection, transfer.lastActivity);
   }
 
   handleFileReject(id, connection, reason) {
     const transfer = this._transfers.get(id);
     if (transfer && transfer.connection === connection && transfer.direction === 'out' && transfer.queued) {
-      this._finish(transfer, 'rejected', { reason: rejectionReasons.get(reason) });
+      this._finish(transfer, 'rejected', { reason: rejectionReasons.get(reason), file: transfer.file });
     }
   }
 
@@ -187,13 +230,23 @@ export class TransferEngine extends EventBus {
   }
 
   closePeer(connection) {
-    for (const transfer of this._transfers.values()) {
-      if (transfer.connection === connection && !transfer.committing) this._fail(transfer, 'The device disconnected.');
+    this._closing = connection;
+    try {
+      for (const transfer of this._transfers.values()) {
+        if (transfer.connection === connection && !transfer.committing) this._fail(transfer, 'The device disconnected.');
+      }
+    } finally {
+      this._closing = null;
     }
   }
 
   close() {
-    for (const transfer of this._transfers.values()) this._fail(transfer, 'The room closed.');
+    this._closing = true;
+    try {
+      for (const transfer of this._transfers.values()) this._fail(transfer, 'The room closed.');
+    } finally {
+      this._closing = null;
+    }
     this._downloads.clear();
   }
 
@@ -205,17 +258,18 @@ export class TransferEngine extends EventBus {
 
     const chunk = new Uint8Array(data, HEADER_SIZE);
     const offset = Number(new DataView(data).getBigUint64(ID_LENGTH));
-    const received = transfer.writable ? transfer.received : transfer.bytes;
+    const received = transfer.toDisk ? transfer.received : transfer.bytes;
     if (offset !== received || chunk.byteLength !== Math.min(CHUNK_SIZE, transfer.size - received) ||
-        (transfer.writable && received + chunk.byteLength - transfer.bytes > DISK_WINDOW + CHUNK_SIZE)) {
+        (transfer.toDisk && received + chunk.byteLength - transfer.bytes > DISK_WINDOW + CHUNK_SIZE)) {
       this._fail(transfer, 'The received data did not match the file offer.', true);
       return;
     }
 
     transfer.chunks.push(chunk);
-    if (transfer.writable) {
+    if (transfer.toDisk) {
       transfer.received += chunk.byteLength;
       transfer.lastActivity = Date.now();
+      this._activity.set(connection, transfer.lastActivity);
       void this._flushDisk(transfer);
       return;
     }
@@ -258,9 +312,18 @@ export class TransferEngine extends EventBus {
 
   async _flushDisk(transfer) {
     if (transfer.writing || transfer.committing) return;
-    const { id, writable } = transfer;
+    const { id } = transfer;
     transfer.writing = true;
     try {
+      if (!transfer.writable) {
+        const opened = await transfer.openWritable();
+        if (this._transfers.get(id) !== transfer) {
+          void opened.abort().catch(() => {});
+          return;
+        }
+        transfer.writable = opened;
+      }
+      const { writable } = transfer;
       while (this._transfers.get(id) === transfer &&
           (transfer.received - transfer.bytes >= DISK_BATCH || transfer.received === transfer.size)) {
         const batch = new Uint8Array(transfer.received - transfer.bytes);
@@ -315,8 +378,8 @@ export class TransferEngine extends EventBus {
     }
   }
 
-  _details({ id, peerId, name, size, type, direction }) {
-    return { id, peerId, name, size, type, direction };
+  _details({ id, peerId, name, size, type, direction, waiting }) {
+    return { id, peerId, name, size, type, direction, waiting: Boolean(waiting) };
   }
 
   _start(transfer) {
@@ -325,13 +388,16 @@ export class TransferEngine extends EventBus {
     transfer.lastProgress = transfer.startTime;
     this._watch(transfer, IDLE_TIMEOUT, 'The file transfer stopped responding.');
     this.emit('transfer:started', this._details(transfer));
+    if (transfer.direction === 'out') this._offerNext(transfer.connection);
   }
 
   _watch(transfer, timeout, reason) {
     clearTimeout(transfer.timer);
     transfer.lastActivity = Date.now();
     const check = () => {
-      const remaining = timeout - (Date.now() - transfer.lastActivity);
+      const last = transfer.queued ? transfer.lastActivity
+        : Math.max(transfer.lastActivity, this._activity.get(transfer.connection) ?? 0);
+      const remaining = timeout - (Date.now() - last);
       if (remaining > 0) transfer.timer = setTimeout(check, remaining);
       else this._fail(transfer, reason, true);
     };
@@ -342,6 +408,7 @@ export class TransferEngine extends EventBus {
     transfer.bytes += bytes;
     const now = Date.now();
     transfer.lastActivity = now;
+    this._activity.set(transfer.connection, now);
     if (transfer.bytes < transfer.size && now - transfer.lastProgress < 100) return;
     transfer.lastProgress = now;
     const elapsed = (now - transfer.startTime) / 1000;
@@ -362,5 +429,6 @@ export class TransferEngine extends EventBus {
     this._transfers.delete(transfer.id);
     if (transfer.writable && status !== 'complete') void transfer.writable.abort().catch(() => {});
     this.emit(`transfer:${status}`, { ...this._details(transfer), ...extra });
+    if (transfer.direction === 'out') this._offerNext(transfer.connection);
   }
 }

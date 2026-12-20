@@ -45,3 +45,14 @@ export function fileIcon(type) {
   if (type.includes('text')) return 'ph-file-text';
   return 'ph-file';
 }
+
+// A file name safe on Windows, macOS, and Linux: no path separators, reserved characters, or leading dots.
+export function safeFileName(name) {
+  return String(name).replace(/[\\/:*?"<>|\0-\x1f]/g, '_').replace(/^\.+/, '_').slice(0, 255) || 'file';
+}
+
+// `photo.jpg` -> `photo (2).jpg`
+export function numberedName(name, n) {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+}

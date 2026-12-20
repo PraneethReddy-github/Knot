@@ -133,7 +133,7 @@
 .transfer-item progress { display: block; width: min(312px, 100%); height: 4px; margin-top: 4px; }
 .transfer-actions { display: flex; align-items: center; gap: 4px; }
 .transfer-toolbar:has(.transfer-bulk:not([hidden])) { margin-bottom: 8px; }
-.transfer-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding-block: 4px; }
+.transfer-bulk { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; padding-block: 4px; }
 .bulk-label, .bulk-select { margin-inline-end: auto; color: var(--muted); font-size: 12px; }
 .bulk-select { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 .transfer-check, .bulk-select input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); cursor: pointer; }

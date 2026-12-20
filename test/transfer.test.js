@@ -207,3 +207,69 @@ test('aborts an unfinished disk write on disconnect and retains the sender file 
   assert.match((await failedReceive).reason, /disconnected/);
   assert.equal(aborted, 1);
 });
+
+test('queues offers past the pending limit and sends one file at a time', { timeout: 10000 }, async t => {
+  const { sender, receiver, outgoing, frames } = connect(t);
+  let pendingPeak = 0;
+  const pending = new Set();
+  receiver.on('transfer:offer', ({ id }) => {
+    pending.add(id);
+    pendingPeak = Math.max(pendingPeak, pending.size);
+    // Answer later so the sender's queue actually fills up.
+    setTimeout(() => { pending.delete(id); receiver.acceptFile(id); }, 5);
+  });
+  const count = 40;
+  const received = all(receiver, count);
+  const files = Array.from({ length: count }, (_, index) => new File([Buffer.alloc(20_000, index)], `photo-${index}.jpg`));
+  const ids = files.map(file => sender.sendFile('receiver', file, outgoing));
+  assert.ok(ids.every(Boolean));
+  const downloads = await received;
+  assert.ok(pendingPeak <= 32, `peak pending offers ${pendingPeak}`);
+  for (const { id, blob } of downloads) {
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()), Buffer.alloc(20_000, ids.indexOf(id)));
+  }
+  // Frames of different files never interleave.
+  const order = frames.map(frame => Buffer.from(frame, 0, 32).toString());
+  const runs = order.filter((id, index) => id !== order[index - 1]);
+  assert.equal(runs.length, new Set(order).size);
+});
+
+test('opens a lazy disk destination only when its data arrives', { timeout: 10000 }, async t => {
+  const { sender, receiver, outgoing } = connect(t);
+  const opened = [];
+  const written = new Map();
+  let open = 0;
+  let peakOpen = 0;
+  receiver.on('transfer:offer', ({ id, name }) => receiver.acceptFile(id, async () => {
+    opened.push(name);
+    peakOpen = Math.max(peakOpen, ++open);
+    const parts = [];
+    written.set(name, parts);
+    return {
+      async write(batch) { parts.push(Buffer.from(batch)); },
+      async close() { open--; },
+      async abort() { assert.fail('aborted a healthy transfer'); },
+    };
+  }));
+  const saved = all(receiver, 3);
+  const files = [3, 1, 2].map(n => new File([Buffer.alloc(n * 300_000, n)], `video-${n}.mp4`));
+  for (const file of files) sender.sendFile('receiver', file, outgoing);
+  const results = await saved;
+  assert.ok(results.every(result => result.savedToDisk));
+  assert.equal(peakOpen, 1);
+  assert.deepEqual(opened, files.map(file => file.name));
+  for (const file of files) {
+    assert.deepEqual(Buffer.concat(written.get(file.name)), Buffer.from(await file.arrayBuffer()));
+  }
+});
+
+test('a capacity decline keeps the file so the sender can retry', { timeout: 5000 }, async t => {
+  const { sender, receiver, outgoing } = connect(t);
+  const file = new File(['x'], 'later.txt');
+  receiver.once('transfer:offer', ({ id }) => receiver.rejectFile(id, 'busy'));
+  const rejected = next(sender, 'rejected');
+  sender.sendFile('receiver', file, outgoing);
+  const result = await rejected;
+  assert.equal(result.file, file);
+  assert.match(result.reason, /waiting for approval/);
+});

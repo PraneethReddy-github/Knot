@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -144,9 +144,10 @@ try {
     window.receivedTestBytes = 0;
     window.countTestBytes = true;
   });
-  await host.locator('#file-input').setInputFiles(retryFile);
+  const queuedFile = { name: 'queued.txt', mimeType: 'text/plain', buffer: Buffer.from('waiting its turn') };
+  await host.locator('#file-input').setInputFiles([retryFile, queuedFile]);
   const incoming = guestA.locator('.transfer-item').filter({ hasText: retryFile.name });
-  await incoming.getByRole('button', { name: `Accept ${retryFile.name}` }).click();
+  await guestA.getByRole('button', { name: 'Accept all' }).click();
   await guestA.waitForFunction(() => window.receivedTestBytes >= 1024 * 1024);
   assert.ok(await guestA.evaluate(() => window.receivedTestBytes) < content.byteLength);
   await guestA.evaluate(() => window.cutRoomTransport());
@@ -158,13 +159,71 @@ try {
   await host.evaluate(() => { window.pauseTransferTraffic = false; });
   await guestContext.setOffline(false);
   await host.getByLabel('Send to').waitFor({ timeout: 20_000 });
-  await retry.click();
-  await incoming.getByRole('button', { name: `Accept ${retryFile.name}` }).click();
-  const [recovered] = await Promise.all([
-    guestA.waitForEvent('download'), incoming.getByRole('link', { name: `Download ${retryFile.name}` }).click(),
-  ]);
-  assert.equal(await hash(await recovered.path()), createHash('sha256').update(retryFile.buffer).digest('hex'));
-  console.log('Passed mid-transfer disconnection, failure UI, reconnect, and byte-exact retry from the start.');
+  await host.getByRole('button', { name: 'Retry failed (2)' }).click();
+  await guestA.getByRole('button', { name: 'Accept all' }).click();
+  for (const file of [retryFile, queuedFile]) {
+    const [recovered] = await Promise.all([
+      guestA.waitForEvent('download'), guestA.getByRole('link', { name: `Download ${file.name}` }).click(),
+    ]);
+    assert.equal(await hash(await recovered.path()), createHash('sha256').update(file.buffer).digest('hex'));
+  }
+  console.log('Passed mid-transfer disconnection, failure UI, reconnect, and Retry failed for every interrupted file.');
+
+  // Phone-to-laptop batch: many photos plus a video over the in-browser limit, saved into one folder.
+  const batchHost = await browser.newPage();
+  await batchHost.goto(base);
+  await batchHost.getByRole('button', { name: 'Create room' }).click();
+  await batchHost.locator('#room-code-display').waitFor();
+  const folderGuest = await (await browser.newContext()).newPage();
+  await folderGuest.addInitScript(() => {
+    // Headless Chromium cannot drive the folder picker. Use a real origin-private folder.
+    window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('knot-test', { create: true });
+  });
+  await folderGuest.goto(batchHost.url());
+  await batchHost.locator('.file-drop-zone button:enabled').waitFor({ timeout: 20_000 });
+  const photoDir = join(dir, 'photos');
+  await mkdir(join(photoDir, 'second'), { recursive: true });
+  const batch = [];
+  for (let index = 0; index < 60; index++) {
+    const path = join(photoDir, `IMG_${String(index).padStart(4, '0')}.jpg`);
+    const bytes = Buffer.alloc(30_000 + index * 997, index % 251);
+    await writeFile(path, bytes);
+    batch.push({ path, bytes });
+  }
+  const duplicate = join(photoDir, 'second', 'IMG_0000.jpg');
+  await writeFile(duplicate, Buffer.from('a different photo with the same name'));
+  const video = join(dir, 'holiday.mp4');
+  const videoSize = 520 * 1024 * 1024 + 11;
+  const videoHandle = await open(video, 'w');
+  try {
+    await videoHandle.truncate(videoSize);
+    await videoHandle.write(Buffer.from('Knot video marker'), 0, undefined, videoSize - 17);
+  } finally { await videoHandle.close(); }
+  await batchHost.locator('#file-input').setInputFiles([...batch.map(item => item.path), duplicate, video]);
+  await folderGuest.getByRole('button', { name: 'Save all to folder' }).click();
+  const total = batch.length + 2;
+  await folderGuest.waitForFunction(count => document.querySelectorAll('.transfer-item[data-state="complete"]').length === count,
+    total, { timeout: 300_000, polling: 500 });
+  const saved = await folderGuest.evaluate(async () => {
+    const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('knot-test');
+    const result = {};
+    for await (const [name, handle] of folder.entries()) {
+      const file = await handle.getFile();
+      const head = file.size > 1e6 ? await file.slice(file.size - 17).text() : null;
+      const digest = head ? null : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())),
+        byte => byte.toString(16).padStart(2, '0')).join('');
+      result[name] = { size: file.size, digest, head };
+    }
+    return result;
+  });
+  assert.equal(Object.keys(saved).length, total);
+  for (const { path, bytes } of batch) {
+    const name = path.split('/').pop();
+    assert.equal(saved[name]?.digest, createHash('sha256').update(bytes).digest('hex'), name);
+  }
+  assert.equal(saved['IMG_0000 (2).jpg']?.size, 36);
+  assert.deepEqual(saved['holiday.mp4'], { size: videoSize, digest: null, head: 'Knot video marker' });
+  console.log(`Passed ${total} files, including ${videoSize} bytes of video, saved into one folder with one click.`);
 
   if (large) {
     diskReceiver = await chromium.launchPersistentContext(profile, launch);

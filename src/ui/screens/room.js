@@ -134,7 +134,6 @@ export function renderRoom(app, room, onLeave) {
   for (const event of ['offer', 'queued', 'started', 'progress', 'complete', 'cancelled', 'rejected', 'failed']) {
     listeners.push(room.on(`transfer:${event}`, (data) => {
       transferList.update(data, event === 'progress' ? 'started' : event, room.peers.get(data.peerId)?.name);
-      if (event === 'offer') showToast(`File offer from ${room.peers.get(data.peerId)?.name || 'a peer'}.`);
     }));
   }
   listeners.push(room.on('error', ({ message, fatal }) => { if (!fatal) showToast(message, 'error'); }));
