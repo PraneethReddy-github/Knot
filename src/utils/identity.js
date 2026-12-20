@@ -1,59 +1,38 @@
-const COLORS = [
-  '#7C3AED', '#06B6D4', '#10B981', '#F59E0B', '#EF4444',
-  '#EC4899', '#8B5CF6', '#14B8A6', '#F97316', '#6366F1',
-  '#A855F7', '#0EA5E9', '#84CC16', '#E11D48', '#D946EF',
-];
-
+const COLORS = ['#805034', '#546a45', '#486777', '#865565', '#71577d', '#745b3d'];
 const STORAGE_KEY = 'knot_identity';
+let identity;
 
 function detectDeviceName() {
   const ua = navigator.userAgent;
-  let os = 'Device';
-  if (/Windows/.test(ua)) os = 'Windows';
-  else if (/Macintosh|Mac OS/.test(ua)) os = 'Mac';
-  else if (/Linux/.test(ua)) os = 'Linux';
-  else if (/Android/.test(ua)) os = 'Android';
-  else if (/iPhone|iPad/.test(ua)) os = 'iOS';
-
-  let browser = '';
-  if (/Firefox\//.test(ua)) browser = 'Firefox';
-  else if (/Edg\//.test(ua)) browser = 'Edge';
-  else if (/Chrome\//.test(ua)) browser = 'Chrome';
-  else if (/Safari\//.test(ua)) browser = 'Safari';
-
-  return browser ? `${browser} on ${os}` : os;
-}
-
-function generateId() {
-  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  let id = 'kn_';
-  for (let i = 0; i < 10; i++) {
-    id += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return id;
+  if (/iPhone/.test(ua)) return 'iPhone';
+  if (/iPad/.test(ua)) return 'iPad';
+  if (/Android/.test(ua)) return 'Android';
+  if (/Windows/.test(ua)) return 'Windows';
+  if (/Macintosh|Mac OS/.test(ua)) return 'Mac';
+  if (/Linux/.test(ua)) return 'Linux';
+  return 'Guest';
 }
 
 export function getIdentity() {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored) {
-    try { return JSON.parse(stored); } catch {}
-  }
-  const identity = {
-    id: generateId(),
-    name: detectDeviceName(),
-    color: COLORS[Math.floor(Math.random() * COLORS.length)],
+  if (identity) return identity;
+  let profile;
+  try { profile = JSON.parse(localStorage.getItem(STORAGE_KEY)); } catch {}
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  identity = {
+    id: 'kn_' + Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    name: typeof profile?.name === 'string' && profile.name.trim() ? profile.name.trim().slice(0, 40) : detectDeviceName(),
+    color: /^#[0-9a-f]{6}$/i.test(profile?.color) ? profile.color : COLORS[bytes[0] % COLORS.length],
   };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(identity));
   return identity;
 }
 
-export function updateIdentity(updates) {
+export function updateIdentity({ name }) {
   const current = getIdentity();
-  const updated = { ...current, ...updates };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-  return updated;
+  identity = { ...current, name: name.trim().slice(0, 40) || current.name };
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ name: identity.name, color: identity.color })); } catch {}
+  return identity;
 }
 
 export function getInitial(name) {
-  return (name || '?')[0].toUpperCase();
+  return (Array.from(name || '?')[0] || '?').toUpperCase();
 }

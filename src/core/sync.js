@@ -1,125 +1,235 @@
 import EventBus from '../utils/events.js';
 import { MSG } from './protocol.js';
 
+const emptyState = () => ({
+  streamId: null,
+  mediaName: null,
+  duration: 0,
+  position: 0,
+  playing: false,
+  ended: false,
+});
+
 export class SyncController extends EventBus {
-  constructor(isHost) {
+  constructor(isHost, connections) {
     super();
     this._isHost = isHost;
-    this._syncInterval = null;
-    this._state = {
-      playing: false,
-      position: 0,
-      mediaName: null,
-      timestamp: Date.now(),
-    };
+    this._connections = connections;
+    this._state = emptyState();
+    this._remoteStreams = new Map();
+    this._lastBroadcast = 0;
   }
 
-  get isHost() { return this._isHost; }
   get state() { return this._state; }
+  get canCapture() { return !!(this._video?.captureStream || this._video?.mozCaptureStream); }
+  get loading() { return this._loading; }
+  get error() { return this._error; }
 
-  setHost(isHost) {
-    this._isHost = isHost;
+  setVideoElement(video) {
+    this._videoEvents?.abort();
+    this._videoEvents = new AbortController();
+    this._video = video;
+    if (!this._isHost) {
+      this._attachRemoteStream();
+      return;
+    }
+
+    const options = { signal: this._videoEvents.signal };
+    video.addEventListener('loadedmetadata', () => this._startCapture(), options);
+    video.addEventListener('error', () => {
+      if (this._url) this._failVideo('This video could not be opened. Try a different file or format.');
+    }, options);
+    video.addEventListener('timeupdate', () => {
+      this._readVideoState();
+      if (this._state.playing && performance.now() - this._lastBroadcast >= 1000) this._sendState();
+    }, options);
+    for (const event of ['playing', 'pause', 'seeked', 'ended', 'durationchange']) {
+      video.addEventListener(event, () => this._broadcastVideoState(), options);
+    }
   }
 
-  startSyncing(connections) {
+  streamVideo(file) {
+    if (!this._isHost || !this.canCapture) return;
+    this.stopVideo();
+    this._url = URL.createObjectURL(file);
+    this._filename = file.name.slice(0, 255);
+    this._loading = true;
+    this._video.src = this._url;
+    this.emit('change');
+  }
+
+  stopVideo() {
     if (!this._isHost) return;
-    this.stopSyncing();
-    this._syncInterval = setInterval(() => {
-      this._broadcastState(connections);
-    }, 5000);
+    const hadStream = !!this._mediaStream;
+    this._releaseCapture();
+    if (hadStream) {
+      for (const connection of this._connections.values()) connection.setMediaStream(null);
+      this._sendState();
+    }
+    this.emit('change');
   }
 
-  stopSyncing() {
-    clearInterval(this._syncInterval);
-    this._syncInterval = null;
+  async hostPlay() {
+    if (!this._isHost || !this._mediaStream) return;
+    const stream = this._mediaStream;
+    this._error = null;
+    try {
+      await this._video.play();
+    } catch {
+      if (stream !== this._mediaStream) return;
+      this._error = 'Playback did not start. Press Play to retry.';
+      this.emit('change');
+    }
   }
 
-  hostPlay(position, connections) {
+  hostPause() {
+    if (this._isHost && this._mediaStream) this._video.pause();
+  }
+
+  hostSeek(position) {
+    if (!this._isHost || !this._mediaStream || this._state.duration === null || !Number.isFinite(position)) return;
+    this._video.currentTime = Math.max(0, Math.min(this._state.duration, position));
+  }
+
+  connectPeer(connection) {
     if (!this._isHost) return;
-    this._state.playing = true;
-    this._state.position = position;
-    this._state.timestamp = Date.now();
-    this._broadcast(connections, MSG.PLAY, { position, timestamp: this._state.timestamp });
-    this.emit('play', { position });
+    if (this._mediaStream) connection.setMediaStream(this._mediaStream);
+    connection.sendControl(MSG.SYNC_STATE, this._state);
   }
 
-  hostPause(position, connections) {
-    if (!this._isHost) return;
-    this._state.playing = false;
-    this._state.position = position;
-    this._state.timestamp = Date.now();
-    this._broadcast(connections, MSG.PAUSE, { position });
-    this.emit('pause', { position });
+  handleSyncMessage({ payload }) {
+    if (this._isHost || !payload) return;
+    const { streamId, mediaName, duration, position, playing, ended } = payload;
+    if (streamId === null) {
+      this._remoteStreams.delete(this._state.streamId);
+      this._state = emptyState();
+    } else {
+      if (typeof streamId !== 'string' || !streamId || streamId.length > 128 ||
+          typeof mediaName !== 'string' || mediaName.length > 255 ||
+          (duration !== null && (!Number.isFinite(duration) || duration <= 0)) ||
+          !Number.isFinite(position) ||
+          typeof playing !== 'boolean' || typeof ended !== 'boolean') return;
+      if (streamId !== this._state.streamId) this._remoteStreams.delete(this._state.streamId);
+      this._state = {
+        streamId, mediaName, duration,
+        position: Math.max(0, Math.min(position, duration ?? Infinity)),
+        playing, ended,
+      };
+    }
+    this._attachRemoteStream();
+    this.emit('change');
   }
 
-  hostSeek(position, connections) {
-    if (!this._isHost) return;
-    this._state.position = position;
-    this._state.timestamp = Date.now();
-    this._broadcast(connections, MSG.SEEK, { position, timestamp: this._state.timestamp });
-    this.emit('seek', { position });
-  }
-
-  handleSyncMessage(msg, videoElement) {
+  attachTrack(event) {
     if (this._isHost) return;
-
-    switch (msg.type) {
-      case MSG.PLAY:
-        if (videoElement) {
-          videoElement.currentTime = msg.payload.position;
-          videoElement.play().catch(() => {});
-        }
-        this.emit('play', msg.payload);
-        break;
-
-      case MSG.PAUSE:
-        if (videoElement) {
-          videoElement.currentTime = msg.payload.position;
-          videoElement.pause();
-        }
-        this.emit('pause', msg.payload);
-        break;
-
-      case MSG.SEEK:
-        if (videoElement) {
-          videoElement.currentTime = msg.payload.position;
-        }
-        this.emit('seek', msg.payload);
-        break;
-
-      case MSG.SYNC_STATE:
-        this._correctDrift(msg.payload, videoElement);
-        break;
+    for (const stream of event.streams) {
+      this._remoteStreams.set(stream.id, stream);
+      if (this._remoteStreams.size > 3) {
+        const oldestPending = [...this._remoteStreams.keys()].find(id => id !== this._state.streamId);
+        this._remoteStreams.delete(oldestPending);
+      }
     }
+    this._attachRemoteStream();
+    this.emit('change');
   }
 
-  _correctDrift(hostState, videoElement) {
-    if (!videoElement || !hostState.playing) return;
-
-    const networkDelay = 0.05;
-    const expectedPosition = hostState.position + ((Date.now() - hostState.timestamp) / 1000) + networkDelay;
-    const drift = videoElement.currentTime - expectedPosition;
-
-    if (Math.abs(drift) > 2) {
-      videoElement.currentTime = expectedPosition;
-    } else if (Math.abs(drift) > 0.5) {
-      videoElement.playbackRate = drift > 0 ? 0.95 : 1.05;
-      setTimeout(() => { videoElement.playbackRate = 1.0; }, 2000);
-    }
+  disconnectHost() {
+    if (this._isHost) return;
+    this._remoteStreams.clear();
+    this._state = emptyState();
+    this._attachRemoteStream();
+    this.emit('change');
   }
 
-  _broadcastState(connections) {
-    this.emit('sync:request');
-    const payload = {
-      ...this._state,
-      timestamp: Date.now(),
+  dispose() {
+    this._videoEvents?.abort();
+    if (this._isHost) this._releaseCapture();
+    else this.disconnectHost();
+    this._video = null;
+  }
+
+  _startCapture() {
+    if (!this._loading || this._video.currentSrc !== this._url) return;
+    const video = this._video;
+    if (!(video.duration > 0) || !video.videoWidth) {
+      this._failVideo('Choose a video file that plays in this browser.');
+      return;
+    }
+    try {
+      const capture = video.captureStream || video.mozCaptureStream;
+      this._mediaStream = capture.call(video);
+    } catch {
+      this._failVideo('This video could not be shared. Try a different file.');
+      return;
+    }
+    this._loading = false;
+    this._state = {
+      ...emptyState(),
+      streamId: this._mediaStream.id,
+      mediaName: this._filename,
     };
-    this._broadcast(connections, MSG.SYNC_STATE, payload);
+    this._captureEvents = new AbortController();
+    for (const event of ['addtrack', 'removetrack']) {
+      this._mediaStream.addEventListener(event, () => this._updateTracks(), { signal: this._captureEvents.signal });
+    }
+    this._updateTracks();
+    this._broadcastVideoState();
   }
 
-  _broadcast(connections, type, payload) {
-    for (const conn of connections.values()) {
-      conn.sendControl(type, payload);
+  _updateTracks() {
+    for (const peer of this._connections.values()) peer.setMediaStream(this._mediaStream);
+  }
+
+  _readVideoState() {
+    if (!this._mediaStream) return;
+    Object.assign(this._state, {
+      duration: Number.isFinite(this._video.duration) ? this._video.duration : null,
+      position: this._video.currentTime,
+      playing: !this._video.paused && !this._video.ended,
+      ended: this._video.ended,
+    });
+    this.emit('change');
+  }
+
+  _broadcastVideoState() {
+    if (!this._mediaStream) return;
+    this._readVideoState();
+    this._sendState();
+  }
+
+  _sendState() {
+    this._lastBroadcast = performance.now();
+    for (const connection of this._connections.values()) connection.sendControl(MSG.SYNC_STATE, this._state);
+  }
+
+  _attachRemoteStream() {
+    if (!this._video) return;
+    // Signaling and data channels can deliver the track and its metadata in either order.
+    const stream = this._remoteStreams.get(this._state.streamId) ?? null;
+    if (stream === this._video.srcObject) return;
+    this._video.srcObject = stream;
+    if (stream) this._video.play().catch(() => this.emit('change'));
+  }
+
+  _failVideo(message) {
+    this.stopVideo();
+    this._error = message;
+    this.emit('change');
+  }
+
+  _releaseCapture() {
+    this._captureEvents?.abort();
+    for (const track of this._mediaStream?.getTracks() ?? []) track.stop();
+    this._mediaStream = null;
+    this._state = emptyState();
+    this._loading = false;
+    this._error = null;
+    if (this._url) {
+      this._video.pause();
+      this._video.removeAttribute('src');
+      this._video.load();
+      URL.revokeObjectURL(this._url);
+      this._url = null;
     }
   }
 }

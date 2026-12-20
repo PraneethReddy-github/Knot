@@ -1,105 +1,150 @@
 import { el } from '../render.js';
+import { icon } from '../icons.js';
 import { formatTime } from '../../utils/format.js';
 
+function updateText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 export function createPlayer(room) {
-  const video = el('video', {
-    id: 'knot-video',
-    style: { width: '100%', height: '100%', objectFit: 'contain', background: '#000' },
+  const { isHost, sync } = room;
+  const video = el('video', { id: 'knot-video', playsinline: '', preload: 'metadata' });
+  video.muted = !isHost;
+
+  const fileInput = el('input', { type: 'file', accept: 'video/*', hidden: '' });
+  fileInput.addEventListener('change', () => {
+    const [file] = fileInput.files;
+    if (file) room.streamVideo(file);
+    fileInput.value = '';
   });
 
-  const timeDisplay = el('span', { className: 'video-time', id: 'video-time' }, '00:00 / 00:00');
-
-  const seekBar = el('input', {
-    type: 'range',
-    className: 'video-seek',
-    id: 'video-seek',
-    min: '0',
-    max: '100',
-    value: '0',
-    step: '0.1',
-  });
-
-  const playBtn = el('button', {
-    className: 'btn btn-icon btn-ghost',
-    id: 'video-play-btn',
-    style: { color: 'white', fontSize: '20px' },
-  }, el('i', { className: 'ph ph-play' }));
-
-  const volumeBtn = el('button', {
-    className: 'btn btn-icon btn-ghost',
-    style: { color: 'white', fontSize: '18px' },
-    id: 'video-volume-btn',
-  }, el('i', { className: 'ph ph-speaker-high' }));
-
-  const controls = el('div', { className: 'video-controls' },
-    playBtn,
-    seekBar,
-    timeDisplay,
-    volumeBtn
+  const chooseButton = el('button', {
+    id: 'select-video-btn', type: 'button', className: 'btn btn-primary', onClick: () => fileInput.click(),
+  }, icon('plus'), 'Choose video');
+  const title = el('strong', { role: 'status' });
+  const detail = el('p');
+  const placeholder = el('div', { className: 'video-placeholder', id: 'video-placeholder' },
+    icon('video'), title, detail, isHost ? chooseButton : null,
   );
+  const stage = el('div', { className: 'video-stage' }, video, placeholder);
 
-  const placeholder = el('div', {
-    id: 'video-placeholder',
-    style: {
-      position: 'absolute', inset: '0', display: 'flex', alignItems: 'center', justifyContent: 'center',
-      flexDirection: 'column', gap: 'var(--space-md)', color: 'var(--color-text-muted)',
-    }
-  },
-    el('i', { className: 'ph ph-film-strip', style: { fontSize: '64px', opacity: '0.3' } }),
-    el('div', { style: { fontSize: 'var(--text-sm)' } },
-      room.isHost ? 'Select a video file to stream' : 'Waiting for host to start streaming...'
-    ),
-    room.isHost ? el('button', {
-      className: 'btn btn-secondary',
-      id: 'select-video-btn',
-      style: { marginTop: 'var(--space-sm)' },
+  let playbackError = false;
+  const playButton = el('button', {
+    id: 'video-play-btn', type: 'button', className: 'btn btn-ghost btn-icon',
+    onClick: () => {
+      if (isHost) {
+        if (video.paused || video.ended) room.hostPlay();
+        else room.hostPause();
+      } else {
+        video.play().catch(() => {
+          playbackError = true;
+          update();
+        });
+      }
     },
-      el('i', { className: 'ph ph-film-strip' }),
-      'Choose Video'
-    ) : null
-  );
-
-  const container = el('div', { className: 'video-container', id: 'video-container' },
-    video,
-    controls,
-    placeholder
-  );
-
-  video.addEventListener('timeupdate', () => {
-    if (!video.duration) return;
-    seekBar.value = (video.currentTime / video.duration) * 100;
-    timeDisplay.textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;
   });
+  const volumeButton = el('button', {
+    id: 'video-volume-btn', type: 'button', className: 'btn btn-ghost btn-icon',
+    onClick: () => { video.muted = !video.muted; },
+  });
+  const fullscreenButton = el('button', {
+    type: 'button', className: 'btn btn-ghost btn-icon', 'aria-label': 'Full screen', title: 'Full screen',
+    onClick: () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else if (container.requestFullscreen) container.requestFullscreen().catch(() => {});
+      else video.webkitEnterFullscreen?.();
+    },
+  }, icon('fullscreen'));
+  const timeline = isHost
+    ? el('input', { type: 'range', className: 'video-seek', 'aria-label': 'Seek video', min: '0', step: '0.1' })
+    : el('progress', { className: 'video-seek', 'aria-label': 'Host playback position' });
+  if (isHost) timeline.addEventListener('input', () => room.hostSeek(Number(timeline.value)));
+  const clock = el('span', { className: 'video-time' });
+  const controls = el('div', { className: 'video-controls', role: 'group', 'aria-label': 'Video controls' },
+    playButton, timeline, clock, volumeButton, fullscreenButton,
+  );
 
-  playBtn.addEventListener('click', () => {
-    if (room.isHost) {
-      if (video.paused) room.hostPlay();
-      else room.hostPause();
+  const mediaName = el('strong', { className: 'video-name' });
+  const status = el('p', { className: 'video-status', role: 'status' });
+  const actions = isHost ? el('div', { className: 'video-actions' },
+    el('button', { type: 'button', className: 'btn btn-ghost', onClick: () => fileInput.click() }, icon('replace'), 'Replace'),
+    el('button', {
+      type: 'button', className: 'btn btn-ghost',
+      onClick: () => {
+        room.stopVideo();
+        chooseButton.focus();
+      },
+    }, icon('stop'), 'Stop'),
+  ) : null;
+  const file = el('div', { className: 'video-file' },
+    el('div', { className: 'video-file-details' }, mediaName, status), actions,
+  );
+  const container = el('div', { className: 'video-container', id: 'video-container' }, stage, controls, file, fileInput);
+
+  const setIcon = (button, label, name) => {
+    if (button.getAttribute('aria-label') === label) return;
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.replaceChildren(icon(name));
+  };
+  const update = () => {
+    const state = sync.state;
+    const hasFile = Boolean(state.streamId);
+    const ready = hasFile && (isHost || Boolean(video.srcObject));
+    stage.dataset.state = ready ? 'ready' : 'empty';
+    video.hidden = !ready;
+    placeholder.hidden = ready;
+    controls.hidden = !ready;
+    file.hidden = !hasFile;
+    fullscreenButton.hidden = !document.fullscreenEnabled && !video.webkitEnterFullscreen;
+
+    if (!ready) {
+      chooseButton.hidden = !sync.canCapture || sync.loading;
+      if (sync.loading) {
+        updateText(title, 'Opening video…');
+        updateText(detail, '');
+      } else if (isHost) {
+        updateText(title, sync.canCapture ? 'No video selected' : 'Video sharing unavailable');
+        updateText(detail, sync.error || (sync.canCapture
+          ? 'Choose a video to play for everyone in the room.'
+          : 'Open the room in a browser that supports video capture, such as Chrome.'));
+      } else {
+        updateText(title, hasFile ? 'Connecting to video…' : 'Waiting for the host');
+        updateText(detail, hasFile ? '' : 'The host can choose a video to play here.');
+      }
     }
-  });
 
-  video.addEventListener('play', () => {
-    playBtn.innerHTML = '<i class="ph ph-pause"></i>';
-  });
+    if (!hasFile) return;
+    if (mediaName.textContent !== state.mediaName) {
+      mediaName.textContent = state.mediaName;
+      mediaName.title = state.mediaName;
+    }
+    const playback = state.ended ? 'Ended' : state.playing ? 'Playing' : state.position ? 'Paused' : 'Ready';
+    const message = sync.error || (playbackError ? 'Press Play stream to try again.' : playback);
+    const description = ready ? message : 'Connecting';
+    updateText(status, description);
 
-  video.addEventListener('pause', () => {
-    playBtn.innerHTML = '<i class="ph ph-play"></i>';
-  });
+    const position = formatTime(state.position);
+    timeline.hidden = state.duration === null;
+    if (state.duration !== null) {
+      timeline.max = state.duration;
+      timeline.value = state.position;
+      if (isHost) timeline.setAttribute('aria-valuetext', position);
+    }
+    updateText(clock, state.duration === null ? position : `${position} / ${formatTime(state.duration)}`);
+    playButton.hidden = !isHost && (!video.paused || state.ended);
+    if (isHost && !video.paused && !video.ended) setIcon(playButton, 'Pause', 'pause');
+    else setIcon(playButton, isHost ? 'Play' : 'Play stream', 'play');
+    setIcon(volumeButton, video.muted ? 'Unmute' : 'Mute', video.muted ? 'mute' : 'volume');
+  };
 
-  seekBar.addEventListener('input', () => {
-    if (!room.isHost || !video.duration) return;
-    const time = (seekBar.value / 100) * video.duration;
-    room.hostSeek(time);
+  for (const event of ['play', 'pause', 'volumechange', 'emptied']) video.addEventListener(event, update);
+  video.addEventListener('playing', () => {
+    playbackError = false;
+    update();
   });
-
-  volumeBtn.addEventListener('click', () => {
-    video.muted = !video.muted;
-    volumeBtn.innerHTML = video.muted
-      ? '<i class="ph ph-speaker-slash"></i>'
-      : '<i class="ph ph-speaker-high"></i>';
-  });
-
+  room.once('room:left', sync.on('change', update));
   room.setVideoElement(video);
-
+  update();
   return { container, video };
 }

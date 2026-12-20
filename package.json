@@ -5,11 +5,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node worker/signaling-node.js & vite --host",
+    "dev": "vite",
     "signal": "node worker/signaling-node.js",
     "build": "vite build",
     "start": "node server.js",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test",
+    "test:browser": "node e2e/transfer.mjs",
+    "test:media": "node e2e/media.mjs"
   },
   "devDependencies": {
     "vite": "^8.3.0"

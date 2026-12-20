@@ -1,19 +1,16 @@
-import { WebSocketServer } from 'ws';
-import http from 'http';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { createServer } from 'node:http';
+import { createReadStream, statSync } from 'node:fs';
+import { extname, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { attachSignaling } from './worker/signaling-server.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = process.env.PORT || 8787;
-const DIST = path.join(__dirname, 'dist');
-const rooms = new Map();
+const DIST = fileURLToPath(new URL('./dist', import.meta.url));
 
 const MIME_TYPES = {
-  '.html': 'text/html',
-  '.js': 'application/javascript',
-  '.css': 'text/css',
-  '.json': 'application/json',
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
@@ -21,99 +18,71 @@ const MIME_TYPES = {
   '.woff': 'font/woff',
 };
 
-function serveStatic(req, res) {
-  let filePath = path.join(DIST, req.url === '/' ? 'index.html' : req.url);
-
-  if (!fs.existsSync(filePath)) {
-    filePath = path.join(DIST, 'index.html');
-  }
-
-  const ext = path.extname(filePath);
-  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-
-  try {
-    const content = fs.readFileSync(filePath);
-    res.writeHead(200, {
-      'Content-Type': contentType,
-      'Access-Control-Allow-Origin': '*',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000',
-    });
-    res.end(content);
-  } catch {
-    res.writeHead(404);
-    res.end('Not Found');
-  }
+function unavailable(res, status, message) {
+  res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(message);
 }
 
-const httpServer = http.createServer((req, res) => {
-  if (req.url === '/api/status') {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({
-      service: 'knot',
-      rooms: rooms.size,
-      peers: Array.from(rooms.values()).reduce((sum, r) => sum + r.size, 0),
-    }));
-    return;
-  }
-  serveStatic(req, res);
-});
-
-const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
-
-wss.on('connection', (ws, req) => {
-  const params = new URL(req.url, `http://localhost:${PORT}`).searchParams;
-  const roomCode = params.get('room');
-  const peerId = params.get('peerId');
-  const name = params.get('name') || 'Anonymous';
-  const color = params.get('color') || '#7C3AED';
-
-  if (!roomCode || !peerId) {
-    ws.send(JSON.stringify({ type: 'error', message: 'Room code and peerId required' }));
-    ws.close();
-    return;
-  }
-
-  if (!rooms.has(roomCode)) rooms.set(roomCode, new Map());
-  const room = rooms.get(roomCode);
-  room.set(peerId, { ws, name, color });
-
-  const existingPeers = [];
-  for (const [id, peer] of room.entries()) {
-    if (id !== peerId) existingPeers.push({ peerId: id, name: peer.name, color: peer.color });
-  }
-
-  ws.send(JSON.stringify({ type: 'room_info', room: roomCode, peers: existingPeers, yourId: peerId }));
-
-  for (const [id, peer] of room.entries()) {
-    if (id !== peerId && peer.ws.readyState === 1) {
-      peer.ws.send(JSON.stringify({ type: 'peer_joined', peerId, name, color }));
+export function createKnotServer({ dist = DIST, signalingOptions } = {}) {
+  const root = resolve(dist);
+  const server = createServer((req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD');
+      unavailable(res, 405, 'Method not allowed');
+      return;
     }
-  }
 
-  ws.on('message', (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
-
-    if (msg.type === 'signal' && msg.to) {
-      const target = room.get(msg.to);
-      if (target && target.ws.readyState === 1) {
-        target.ws.send(JSON.stringify({ type: 'signal', from: peerId, data: msg.data }));
-      }
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    } catch {
+      unavailable(res, 400, 'Invalid path');
+      return;
     }
+
+    if (pathname === '/api/status') {
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES['.json'],
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ service: 'knot', ...signaling.status() }));
+      return;
+    }
+
+    const file = resolve(root, pathname === '/' ? 'index.html' : `.${pathname}`);
+    let stat;
+    if (!file.includes('\0') && file.startsWith(root + sep)) {
+      try { stat = statSync(file, { throwIfNoEntry: false }); } catch {}
+    }
+    if (!stat || !stat.isFile()) {
+      unavailable(res, 404, 'Not found');
+      return;
+    }
+
+    const ext = extname(file);
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Content-Length': stat.size,
+      'Cache-Control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = createReadStream(file);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
   });
 
-  ws.on('close', () => {
-    room.delete(peerId);
-    for (const [, peer] of room.entries()) {
-      if (peer.ws.readyState === 1) {
-        peer.ws.send(JSON.stringify({ type: 'peer_left', peerId }));
-      }
-    }
-    if (room.size === 0) rooms.delete(roomCode);
-  });
-});
+  const signaling = attachSignaling(server, signalingOptions);
+  return { server, signaling };
+}
 
-httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`Knot running on http://0.0.0.0:${PORT}`);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT ?? 8787);
+  const { server } = createKnotServer();
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`Knot running on http://localhost:${port}`);
+  });
+}

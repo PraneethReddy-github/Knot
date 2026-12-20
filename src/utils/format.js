@@ -1,8 +1,9 @@
 export function formatBytes(bytes) {
   if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0)} ${units[i]}`;
+  const value = bytes / Math.pow(1024, i);
+  return `${value.toFixed(Number.isInteger(value) ? 0 : 1)} ${units[i]}`;
 }
 
 export function formatSpeed(bytesPerSecond) {
@@ -10,7 +11,7 @@ export function formatSpeed(bytesPerSecond) {
 }
 
 export function formatTime(seconds) {
-  if (!seconds || !isFinite(seconds)) return '--:--';
+  if (!Number.isFinite(seconds) || seconds < 0) return '--:--';
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const s = Math.floor(seconds % 60);

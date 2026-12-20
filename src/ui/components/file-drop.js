@@ -1,49 +1,41 @@
 import { el } from '../render.js';
+import { icon } from '../icons.js';
 
 export function createFileDrop(onFiles) {
-  const zone = el('div', { className: 'file-drop-zone', id: 'file-drop-zone' },
-    el('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 'var(--space-md)' } },
-      el('i', { className: 'ph ph-cloud-arrow-up', style: { fontSize: '48px', color: 'var(--color-text-muted)' } }),
-      el('div', {},
-        el('span', { style: { color: 'var(--color-text-primary)', fontWeight: 'var(--weight-medium)' } }, 'Drop files here to share'),
-      ),
-      el('div', { style: { color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)' } }, 'or click to browse'),
-    )
+  const input = el('input', { type: 'file', multiple: '', hidden: '', id: 'file-input' });
+  const browse = el('button', { type: 'button', className: 'btn btn-secondary', onClick: () => input.click() }, icon('plus'), 'Choose files');
+  const hint = el('p', { className: 'drop-hint' });
+  const zone = el('div', { className: 'file-drop-zone' },
+    el('span', { className: 'drop-icon' }, icon('upload')),
+    hint,
+    browse,
+    input,
   );
-
-  const fileInput = el('input', {
-    type: 'file',
-    multiple: 'true',
-    style: { display: 'none' },
-    id: 'file-input',
+  const send = (files) => {
+    if (!browse.disabled && files?.length) onFiles(Array.from(files));
+  };
+  input.addEventListener('change', () => {
+    send(input.files);
+    input.value = '';
   });
-
-  zone.addEventListener('click', () => fileInput.click());
-
-  zone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    zone.classList.add('drag-over');
+  zone.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = browse.disabled ? 'none' : 'copy';
+    zone.classList.toggle('drag-over', !browse.disabled);
   });
-
-  zone.addEventListener('dragleave', () => {
+  zone.addEventListener('dragleave', (event) => {
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove('drag-over');
+  });
+  zone.addEventListener('drop', (event) => {
+    event.preventDefault();
     zone.classList.remove('drag-over');
+    send(event.dataTransfer?.files);
   });
-
-  zone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    zone.classList.remove('drag-over');
-    if (e.dataTransfer.files.length > 0) {
-      onFiles(Array.from(e.dataTransfer.files));
-    }
-  });
-
-  fileInput.addEventListener('change', () => {
-    if (fileInput.files.length > 0) {
-      onFiles(Array.from(fileInput.files));
-      fileInput.value = '';
-    }
-  });
-
-  const wrapper = el('div', {}, zone, fileInput);
-  return wrapper;
+  return {
+    container: zone,
+    setReady(ready) {
+      browse.disabled = !ready;
+      hint.textContent = ready ? 'Drop files here' : 'Invite someone to start sharing files.';
+    },
+  };
 }

@@ -4,296 +4,233 @@ import { PeerConnection } from './connection.js';
 import { TransferEngine } from './transfer.js';
 import { SyncController } from './sync.js';
 import { MSG } from './protocol.js';
+import { createRoomCode, isRoomCode } from './room-code.js';
 import { getIdentity } from '../utils/identity.js';
 
 function getSignalingUrl() {
-  if (import.meta.env.VITE_SIGNALING_URL) return import.meta.env.VITE_SIGNALING_URL;
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const host = window.location.host;
-  if (import.meta.env.DEV) return `${proto}//${window.location.hostname}:8787/ws`;
-  return `${proto}//${host}/ws`;
+  if (import.meta.env?.VITE_SIGNALING_URL) return import.meta.env.VITE_SIGNALING_URL;
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
 }
-const SIGNALING_URL = getSignalingUrl();
 
 export class Room extends EventBus {
   constructor() {
     super();
     this.identity = getIdentity();
     this.code = null;
+    this.hostId = null;
     this.isHost = false;
     this.peers = new Map();
     this.connections = new Map();
-    this.signaling = new SignalingClient(SIGNALING_URL);
+    this.signaling = new SignalingClient(getSignalingUrl());
     this.transfers = new TransferEngine();
     this.sync = null;
-    this._videoElement = null;
-    this._mediaStream = null;
+    this._iceServers = [];
+    this._collisionRetries = 0;
 
     this._bindSignaling();
     this._bindTransfers();
   }
 
   create() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code = '';
-    for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
-    this.code = code;
-    this.isHost = true;
-    this.sync = new SyncController(true);
-    this._bindSync();
-    this.signaling.connect(this.code, this.identity.id, this.identity);
-    this.emit('room:created', { code: this.code });
+    this._collisionRetries = 0;
+    this._connect(createRoomCode(), true);
   }
 
   join(code) {
-    this.code = code.toUpperCase().trim();
-    this.isHost = false;
-    this.sync = new SyncController(false);
-    this._bindSync();
-    this.signaling.connect(this.code, this.identity.id, this.identity);
-    this.emit('room:joining', { code: this.code });
+    this._connect(typeof code === 'string' ? code.trim().toUpperCase() : null, false);
+  }
+
+  _connect(code, isHost) {
+    if (!isRoomCode(code)) {
+      this.emit('error', { message: 'Enter a valid five-character room code.', fatal: true });
+      return;
+    }
+    if (typeof RTCPeerConnection !== 'function') {
+      this.emit('error', { message: 'This browser does not support peer connections.', fatal: true });
+      return;
+    }
+    this.code = code;
+    this.isHost = isHost;
+    this.sync = new SyncController(isHost, this.connections);
+    this.signaling.connect(code, this.identity, isHost ? 'create' : 'join');
+    if (!isHost) this.emit('room:joining', { code });
   }
 
   leave() {
-    this.sync?.stopSyncing();
-    for (const conn of this.connections.values()) conn.close();
-    this.connections.clear();
-    this.peers.clear();
     this.signaling.disconnect();
+    this.sync?.dispose();
+    this.sync = null;
+    this.transfers.close();
+    this._resetPeers();
     this.code = null;
+    this.hostId = null;
     this.emit('room:left');
   }
 
   sendFile(peerId, file) {
     const conn = this.connections.get(peerId);
-    if (!conn) return null;
-    return this.transfers.sendFile(peerId, file, conn);
+    return conn?.fileReady ? this.transfers.sendFile(peerId, file, conn) : null;
   }
 
   sendFileToAll(file) {
-    for (const [peerId] of this.connections) {
-      this.sendFile(peerId, file);
+    let count = 0;
+    for (const peerId of this.connections.keys()) {
+      if (this.sendFile(peerId, file)) count++;
     }
+    return count;
   }
 
-  acceptTransfer(transferId) {
-    this.transfers.acceptFile(transferId);
-  }
+  acceptTransfer(id, writable) { return this.transfers.acceptFile(id, writable); }
+  rejectTransfer(id, reason) { return this.transfers.rejectFile(id, reason); }
+  cancelTransfer(id) { return this.transfers.cancelTransfer(id); }
 
-  rejectTransfer(transferId) {
-    this.transfers.rejectFile(transferId);
-  }
-
-  setVideoElement(el) {
-    this._videoElement = el;
-  }
-
-  streamVideo(file) {
-    if (!this._videoElement) return;
-    const url = URL.createObjectURL(file);
-    this._videoElement.src = url;
-
-    this._videoElement.onloadedmetadata = () => {
-      this.sync.state.mediaName = file.name;
-
-      if (this._videoElement.captureStream) {
-        this._mediaStream = this._videoElement.captureStream();
-      } else if (this._videoElement.mozCaptureStream) {
-        this._mediaStream = this._videoElement.mozCaptureStream();
-      }
-
-      if (this._mediaStream) {
-        for (const conn of this.connections.values()) {
-          for (const track of this._mediaStream.getTracks()) {
-            conn.addTrack(track, this._mediaStream);
-          }
-        }
-      }
-
-      for (const conn of this.connections.values()) {
-        conn.sendControl(MSG.STREAM_OFFER, { name: file.name });
-      }
-
-      this.emit('stream:ready', { name: file.name });
-    };
-  }
-
-  hostPlay() {
-    if (!this._videoElement || !this.isHost) return;
-    this._videoElement.play().catch(() => {});
-    this.sync.hostPlay(this._videoElement.currentTime, this.connections);
-  }
-
-  hostPause() {
-    if (!this._videoElement || !this.isHost) return;
-    this._videoElement.pause();
-    this.sync.hostPause(this._videoElement.currentTime, this.connections);
-  }
-
-  hostSeek(time) {
-    if (!this._videoElement || !this.isHost) return;
-    this._videoElement.currentTime = time;
-    this.sync.hostSeek(time, this.connections);
-  }
+  setVideoElement(video) { return this.sync?.setVideoElement(video); }
+  streamVideo(file) { return this.sync?.streamVideo(file); }
+  stopVideo() { return this.sync?.stopVideo(); }
+  hostPlay() { return this.sync?.hostPlay(); }
+  hostPause() { return this.sync?.hostPause(); }
+  hostSeek(time) { return this.sync?.hostSeek(time); }
 
   _bindSignaling() {
-    this.signaling.on('connected', () => {
-      this.emit('signaling:connected');
+    this.signaling.on('room_info', msg => {
+      this.identity = { ...this.identity, id: msg.yourId, name: msg.yourName ?? this.identity.name };
+      this.hostId = msg.hostId;
+      this._iceServers = msg.iceServers || [];
+      for (const peer of msg.peers) this._addPeer(peer);
     });
+
+    this.signaling.on('connected', () => this.emit('signaling:connected'));
 
     this.signaling.on('disconnected', () => {
       this.emit('signaling:disconnected');
+      this._resetPeers();
     });
 
-    this.signaling.on('peer_joined', (msg) => {
-      const { peerId, name, color } = msg;
-      if (peerId === this.identity.id) return;
+    this.signaling.on('peer_joined', msg => this._addPeer(msg));
+    this.signaling.on('peer_left', msg => this._removePeer(msg.peerId));
+    this.signaling.on('signal', ({ from, data }) => this.connections.get(from)?.handleSignal(data));
 
-      this.peers.set(peerId, { id: peerId, name, color, state: 'connecting' });
-      this.emit('peer:joined', { id: peerId, name, color });
-
-      const isInitiator = this.identity.id > peerId;
-      const conn = new PeerConnection(peerId, this.signaling, isInitiator);
-      this.connections.set(peerId, conn);
-      this._bindPeerConnection(peerId, conn);
-
-      if (isInitiator) {
-        conn.createOffer();
+    this.signaling.on('error', msg => {
+      if (msg.code === 'ROOM_EXISTS' && this.isHost && !this.hostId && this._collisionRetries++ < 3) {
+        this.code = createRoomCode();
+        this.signaling.connect(this.code, this.identity, 'create');
+        return;
       }
-    });
-
-    this.signaling.on('peer_left', (msg) => {
-      const { peerId } = msg;
-      this.peers.delete(peerId);
-      const conn = this.connections.get(peerId);
-      if (conn) {
-        conn.close();
-        this.connections.delete(peerId);
-      }
-      this.emit('peer:left', { id: peerId });
-    });
-
-    this.signaling.on('signal', (msg) => {
-      const { from, data } = msg;
-      let conn = this.connections.get(from);
-      if (!conn) {
-        conn = new PeerConnection(from, this.signaling, false);
-        this.connections.set(from, conn);
-        this._bindPeerConnection(from, conn);
-      }
-      conn.handleSignal(data);
-    });
-
-    this.signaling.on('room_info', (msg) => {
-      if (msg.peers) {
-        for (const p of msg.peers) {
-          if (p.peerId !== this.identity.id) {
-            this.peers.set(p.peerId, { id: p.peerId, name: p.name, color: p.color, state: 'connecting' });
-            this.emit('peer:joined', { id: p.peerId, name: p.name, color: p.color });
-          }
-        }
-      }
-    });
-
-    this.signaling.on('error', (msg) => {
+      if (msg.fatal) this._resetPeers();
       this.emit('error', msg);
     });
   }
 
-  _bindPeerConnection(peerId, conn) {
-    conn.on('connected', () => {
-      const peer = this.peers.get(peerId);
-      if (peer) peer.state = 'connected';
-      this.emit('peer:connected', { id: peerId });
+  _addPeer({ peerId, name, color }) {
+    if (peerId === this.identity.id || this.peers.has(peerId)) return;
+    const peer = { id: peerId, name, color, state: 'connecting' };
+    this.peers.set(peerId, peer);
+    this.emit('peer:joined', peer);
 
-      if (this.isHost && this._mediaStream) {
-        for (const track of this._mediaStream.getTracks()) {
-          conn.addTrack(track, this._mediaStream);
-        }
-        conn.sendControl(MSG.STREAM_OFFER, { name: this.sync.state.mediaName });
-      }
-
-      if (this.isHost) {
-        this.sync.startSyncing(this.connections);
-      }
-    });
-
-    conn.on('disconnected', () => {
-      const peer = this.peers.get(peerId);
-      if (peer) peer.state = 'disconnected';
-      this.emit('peer:disconnected', { id: peerId });
-    });
-
-    conn.on('message', (msg) => {
-      this._handleControlMessage(peerId, msg);
-    });
-
-    conn.on('file:message', (msg) => {
-      this._handleFileMessage(peerId, msg, conn);
-    });
-
-    conn.on('file:data', (data) => {
-      this.transfers.handleFileData(peerId, data);
-    });
-
-    conn.on('track', (event) => {
-      this.emit('track', { peerId, event });
-    });
-  }
-
-  _handleControlMessage(peerId, msg) {
-    switch (msg.type) {
-      case MSG.PLAY:
-      case MSG.PAUSE:
-      case MSG.SEEK:
-      case MSG.SYNC_STATE:
-        if (this.sync) {
-          this.sync.handleSyncMessage(msg, this._videoElement);
-        }
-        break;
-      case MSG.STREAM_OFFER:
-        this.emit('stream:offer', { peerId, name: msg.payload.name });
-        break;
-      default:
-        this.emit('control:message', { peerId, msg });
+    try {
+      const conn = new PeerConnection(peerId, this.signaling, this.identity.id > peerId, this._iceServers);
+      this.connections.set(peerId, conn);
+      this._bindPeerConnection(peer, conn);
+    } catch {
+      peer.state = 'disconnected';
+      this.emit('peer:updated', peer);
+      this.emit('error', { message: `Unable to connect to ${name}.` });
     }
   }
 
+  _removePeer(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+    const conn = this.connections.get(peerId);
+    this.peers.delete(peerId);
+    this.connections.delete(peerId);
+    if (conn) {
+      this.transfers.closePeer(conn);
+      conn.close();
+    }
+    if (peerId === this.hostId && !this.isHost) this.sync?.disconnectHost();
+    this.emit('peer:left', peer);
+  }
+
+  _resetPeers() {
+    for (const peerId of this.peers.keys()) this._removePeer(peerId);
+  }
+
+  _bindPeerConnection(peer, conn) {
+    const peerId = peer.id;
+    const guestOfPeer = () => !this.isHost && this.hostId === peerId;
+
+    const refresh = () => {
+      if (this.connections.get(peerId) !== conn) return;
+      const previous = peer.state;
+      if (['disconnected', 'failed', 'closed'].includes(conn.state)) peer.state = 'disconnected';
+      else if (conn.fileReady && conn.controlReady) peer.state = 'connected';
+      else if (previous !== 'connecting') peer.state = 'disconnected';
+      if (previous !== peer.state && peer.state !== 'connecting') this.emit(`peer:${peer.state}`, peer);
+      this.emit('peer:updated', peer);
+    };
+
+    conn.on('state', state => {
+      if (state === 'failed' || state === 'closed') this.transfers.closePeer(conn);
+      refresh();
+    });
+    conn.on('control:open', () => {
+      if (this.isHost) this.sync?.connectPeer(conn);
+      refresh();
+    });
+    conn.on('control:close', () => {
+      if (guestOfPeer()) this.sync?.disconnectHost();
+      refresh();
+    });
+    conn.on('file:open', refresh);
+    conn.on('file:close', () => {
+      this.transfers.closePeer(conn);
+      refresh();
+    });
+    conn.on('message', msg => {
+      if (guestOfPeer() && msg.type === MSG.SYNC_STATE) this.sync?.handleSyncMessage(msg);
+    });
+    conn.on('track', event => {
+      if (guestOfPeer()) this.sync?.attachTrack(event);
+    });
+    conn.on('file:message', msg => this._handleFileMessage(peerId, msg, conn));
+    conn.on('file:data', data => this.transfers.handleFileData(conn, data));
+    conn.on('error', error => this.emit('error', error));
+  }
+
   _handleFileMessage(peerId, msg, conn) {
+    const payload = msg.payload;
+    if (!payload || typeof payload !== 'object') return;
     switch (msg.type) {
       case MSG.FILE_OFFER:
-        this.transfers.handleFileOffer(peerId, msg.payload, conn);
+        this.transfers.handleFileOffer(peerId, payload, conn);
         break;
       case MSG.FILE_ACCEPT:
-        this.transfers.handleFileAccept(msg.payload.transferId, conn);
-        break;
-      case MSG.FILE_REJECT:
-        this.transfers.handleFileReject(msg.payload.transferId);
+        this.transfers.handleFileAccept(payload.transferId, conn, payload.format, payload.disk);
         break;
       case MSG.FILE_ACK:
-        this.transfers.handleFileAck(msg.payload.transferId);
+        this.transfers.handleFileAck(payload.transferId, conn, payload.offset);
+        break;
+      case MSG.FILE_REJECT:
+        this.transfers.handleFileReject(payload.transferId, conn, payload.reason);
+        break;
+      case MSG.FILE_COMPLETE:
+        this.transfers.handleFileComplete(payload.transferId, conn);
         break;
       case MSG.FILE_CANCEL:
-        this.transfers.cancelTransfer(msg.payload.transferId);
+        this.transfers.handleFileCancel(payload.transferId, conn, payload.failed);
         break;
     }
   }
 
   _bindTransfers() {
-    this.transfers.on('transfer:offer', (data) => this.emit('transfer:offer', data));
-    this.transfers.on('transfer:started', (data) => this.emit('transfer:started', data));
-    this.transfers.on('transfer:progress', (data) => this.emit('transfer:progress', data));
-    this.transfers.on('transfer:complete', (data) => this.emit('transfer:complete', data));
-    this.transfers.on('transfer:cancelled', (data) => this.emit('transfer:cancelled', data));
-    this.transfers.on('transfer:rejected', (data) => this.emit('transfer:rejected', data));
-  }
-
-  _bindSync() {
-    this.sync.on('sync:request', () => {
-      if (this._videoElement) {
-        this.sync.state.position = this._videoElement.currentTime;
-        this.sync.state.playing = !this._videoElement.paused;
-      }
-    });
+    const events = [
+      'offer', 'queued', 'started', 'progress', 'complete', 'cancelled', 'rejected', 'failed',
+    ];
+    for (const event of events) {
+      const name = `transfer:${event}`;
+      this.transfers.on(name, data => this.emit(name, data));
+    }
   }
 }

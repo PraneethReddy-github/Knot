@@ -1,226 +1,366 @@
 import EventBus from '../utils/events.js';
 import { MSG } from './protocol.js';
 
-const CHUNK_SIZE = 64 * 1024;
-const CHUNKS_PER_BLOCK = 32;
+export const MEMORY_FILE_SIZE = 512 * 1024 * 1024;
+export const MAX_FILE_SIZE = 16 * 1024 * 1024 * 1024;
+
+const FILE_FORMAT = 3;
+const ID_LENGTH = 32;
+const HEADER_SIZE = ID_LENGTH + 8;
+const CHUNK_SIZE = 16 * 1024 - HEADER_SIZE;
 const BACKPRESSURE_THRESHOLD = 1024 * 1024;
+const DISK_WINDOW = 2 * 1024 * 1024;
+const DISK_BATCH = 256 * 1024;
+const MAX_PENDING_OFFERS = 32;
+const OFFER_TIMEOUT = 120_000;
+const IDLE_TIMEOUT = 60_000;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const rejectionReasons = new Map([
+  ['unsupported', 'This device is using a different version of Knot. Reload Knot on both devices.'],
+  ['invalid', 'The file offer was invalid.'],
+  ['busy', 'Too many files are waiting for approval on the receiving device.'],
+  ['capacity', 'The receiving device has reached its download limit. Dismiss finished downloads and try again.'],
+  ['disk-required', 'This file needs a receiver that can save directly to disk.'],
+  ['disk-busy', 'Finish another disk download before accepting this file.'],
+]);
 
 export class TransferEngine extends EventBus {
   constructor() {
     super();
-    this._outgoing = new Map();
-    this._incoming = new Map();
+    this._transfers = new Map();
+    this._downloads = new Map();
   }
 
-  async sendFile(peerId, file, connection) {
-    const chunksTotal = Math.ceil(file.size / CHUNK_SIZE);
-    const transferId = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-
-    const transfer = {
-      id: transferId,
-      file,
-      peerId,
-      connection,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      chunksTotal,
-      chunksSent: 0,
-      startTime: Date.now(),
-      cancelled: false,
-    };
-
-    this._outgoing.set(transferId, transfer);
-
-    connection.sendFileMessage(MSG.FILE_OFFER, {
-      transferId,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      chunksTotal,
-    });
-
-    this.emit('transfer:started', {
-      id: transferId,
-      peerId,
-      name: file.name,
-      size: file.size,
-      direction: 'out',
-    });
-
-    return transferId;
-  }
-
-  handleFileAccept(transferId, connection) {
-    const transfer = this._outgoing.get(transferId);
-    if (!transfer) return;
-    this._sendNextBlock(transfer);
-  }
-
-  handleFileReject(transferId) {
-    const transfer = this._outgoing.get(transferId);
-    if (!transfer) return;
-    this._outgoing.delete(transferId);
-    this.emit('transfer:rejected', { id: transferId, peerId: transfer.peerId });
-  }
-
-  async _sendNextBlock(transfer) {
-    if (transfer.cancelled) return;
-    const { file, connection, chunksTotal } = transfer;
-    const startChunk = transfer.chunksSent;
-    const endChunk = Math.min(startChunk + CHUNKS_PER_BLOCK, chunksTotal);
-
-    for (let i = startChunk; i < endChunk; i++) {
-      if (transfer.cancelled) return;
-
-      while (connection.fileChannelBufferedAmount > BACKPRESSURE_THRESHOLD) {
-        await new Promise(r => setTimeout(r, 10));
-      }
-
-      const offset = i * CHUNK_SIZE;
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
-      const chunk = file.slice(offset, end);
-      const buffer = await chunk.arrayBuffer();
-      connection.sendFileData(buffer);
-      transfer.chunksSent = i + 1;
-
-      this.emit('transfer:progress', {
-        id: transfer.id,
-        peerId: transfer.peerId,
-        direction: 'out',
-        progress: transfer.chunksSent / chunksTotal,
-        speed: this._calcSpeed(transfer),
-      });
+  sendFile(peerId, file, connection) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(ID_LENGTH / 2)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    const { name, size, type } = file;
+    const transfer = { id, peerId, connection, name, size, type, direction: 'out', file, queued: true, bytes: 0 };
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_SIZE) {
+      this.emit('transfer:failed', { ...this._details(transfer), reason: 'Files must be 16 GiB or smaller.' });
+      return null;
     }
 
-    if (transfer.chunksSent >= chunksTotal) {
-      this._outgoing.delete(transfer.id);
-      this.emit('transfer:complete', {
-        id: transfer.id,
-        peerId: transfer.peerId,
-        direction: 'out',
-        name: transfer.name,
-      });
+    this._transfers.set(id, transfer);
+    if (!this._send(transfer, MSG.FILE_OFFER, { name, size, type, format: FILE_FORMAT })) {
+      this._fail(transfer, 'Could not reach the receiving device.');
+      return null;
     }
+    this._watch(transfer, OFFER_TIMEOUT, 'The file offer expired.');
+    this.emit('transfer:queued', this._details(transfer));
+    return id;
   }
 
   handleFileOffer(peerId, payload, connection) {
-    const transfer = {
-      id: payload.transferId,
-      peerId,
-      connection,
-      name: payload.name,
-      size: payload.size,
-      type: payload.type,
-      chunksTotal: payload.chunksTotal,
-      chunksReceived: 0,
-      chunks: [],
-      startTime: null,
+    const { transferId: id, name, size, type, format } = payload ?? {};
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,72}$/.test(id)) return;
+    if (this._transfers.has(id) || this._downloads.has(id)) return;
+
+    const transfer = { id, peerId, connection, name, size, type, direction: 'in', queued: true, bytes: 0, chunks: [] };
+    if (format !== FILE_FORMAT) {
+      this._send(transfer, MSG.FILE_REJECT, { reason: 'unsupported' });
+      return;
+    }
+    if (!/^[a-f0-9]{32}$/.test(id) || typeof name !== 'string' || !name || name.length > 512 ||
+        typeof type !== 'string' || type.length > 255 || !Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_SIZE) {
+      this._send(transfer, MSG.FILE_REJECT, { reason: 'invalid' });
+      return;
+    }
+    const pending = Array.from(this._transfers.values()).filter(item => item.connection === connection &&
+      item.direction === 'in' && item.queued).length;
+    if (pending >= MAX_PENDING_OFFERS) {
+      this._send(transfer, MSG.FILE_REJECT, { reason: 'busy' });
+      return;
+    }
+
+    this._transfers.set(id, transfer);
+    this._watch(transfer, OFFER_TIMEOUT, 'The file offer expired.');
+    this.emit('transfer:offer', this._details(transfer));
+  }
+
+  acceptFile(id, writable) {
+    const transfer = this._transfers.get(id);
+    if (transfer?.direction !== 'in' || !transfer.queued) {
+      if (writable) void writable.abort().catch(() => {});
+      return;
+    }
+
+    if (writable) {
+      if ([...this._transfers.values()].filter(item => item.writable).length >= 4) {
+        void writable.abort().catch(() => {});
+        this.rejectFile(id, 'disk-busy');
+        return;
+      }
+      transfer.writable = writable;
+      transfer.received = 0;
+    } else {
+      if (transfer.size > MEMORY_FILE_SIZE) {
+        this.rejectFile(id, 'disk-required');
+        return;
+      }
+      if (transfer.size > this.memoryAvailable()) {
+        this.rejectFile(id, 'capacity');
+        return;
+      }
+    }
+    if (!this._send(transfer, MSG.FILE_ACCEPT, { format: FILE_FORMAT, disk: Boolean(writable) })) {
+      this._fail(transfer, 'Could not reach the sending device.');
+      return;
+    }
+    this._start(transfer);
+    if (transfer.size === 0 && this._transfers.has(id)) {
+      if (writable) void this._flushDisk(transfer);
+      else this._finishDownload(transfer);
+    }
+  }
+
+  // Bytes still free in the browser receive budget (active in-memory transfers plus kept downloads).
+  memoryAvailable() {
+    let reserved = 0;
+    for (const item of this._transfers.values()) {
+      if (item.direction === 'in' && !item.queued && !item.writable) reserved += item.size;
+    }
+    for (const download of this._downloads.values()) reserved += download.size;
+    return MEMORY_FILE_SIZE - reserved;
+  }
+
+  rejectFile(id, reason) {
+    const transfer = this._transfers.get(id);
+    if (transfer?.direction !== 'in' || !transfer.queued) return;
+    this._send(transfer, MSG.FILE_REJECT, { reason });
+    this._finish(transfer, 'rejected', { reason: rejectionReasons.get(reason) });
+  }
+
+  handleFileAccept(id, connection, format, disk) {
+    const transfer = this._transfers.get(id);
+    if (!transfer || transfer.connection !== connection || transfer.direction !== 'out' || !transfer.queued) return;
+    if (format !== FILE_FORMAT) {
+      this._fail(transfer, rejectionReasons.get('unsupported'), true);
+      return;
+    }
+    if (transfer.size > MEMORY_FILE_SIZE && disk !== true) {
+      this._fail(transfer, rejectionReasons.get('disk-required'), true);
+      return;
+    }
+    transfer.disk = disk === true;
+    transfer.acknowledged = 0;
+    this._start(transfer);
+    void this._sendData(transfer);
+  }
+
+  handleFileAck(id, connection, offset) {
+    const transfer = this._transfers.get(id);
+    if (!transfer || transfer.connection !== connection || !transfer.disk ||
+        !Number.isSafeInteger(offset) || offset <= transfer.acknowledged || offset > transfer.bytes) return;
+    transfer.acknowledged = offset;
+    transfer.lastActivity = Date.now();
+  }
+
+  handleFileReject(id, connection, reason) {
+    const transfer = this._transfers.get(id);
+    if (transfer && transfer.connection === connection && transfer.direction === 'out' && transfer.queued) {
+      this._finish(transfer, 'rejected', { reason: rejectionReasons.get(reason) });
+    }
+  }
+
+  handleFileComplete(id, connection) {
+    const transfer = this._transfers.get(id);
+    if (transfer && transfer.connection === connection && transfer.direction === 'out' &&
+        !transfer.queued && transfer.bytes === transfer.size) {
+      this._finish(transfer, 'complete');
+    }
+  }
+
+  handleFileCancel(id, connection, failed) {
+    const transfer = this._transfers.get(id);
+    if (!transfer || transfer.connection !== connection) return;
+    if (failed === true) this._fail(transfer, 'The other device could not finish this transfer.');
+    else this._finish(transfer, 'cancelled');
+  }
+
+  cancelTransfer(id) {
+    const transfer = this._transfers.get(id);
+    if (!transfer || transfer.committing) return;
+    this._send(transfer, MSG.FILE_CANCEL);
+    this._finish(transfer, 'cancelled');
+  }
+
+  closePeer(connection) {
+    for (const transfer of this._transfers.values()) {
+      if (transfer.connection === connection && !transfer.committing) this._fail(transfer, 'The device disconnected.');
+    }
+  }
+
+  close() {
+    for (const transfer of this._transfers.values()) this._fail(transfer, 'The room closed.');
+    this._downloads.clear();
+  }
+
+  handleFileData(connection, data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength <= HEADER_SIZE) return;
+    const id = decoder.decode(new Uint8Array(data, 0, ID_LENGTH));
+    const transfer = this._transfers.get(id);
+    if (!transfer || transfer.connection !== connection || transfer.direction !== 'in' || transfer.queued) return;
+
+    const chunk = new Uint8Array(data, HEADER_SIZE);
+    const offset = Number(new DataView(data).getBigUint64(ID_LENGTH));
+    const received = transfer.writable ? transfer.received : transfer.bytes;
+    if (offset !== received || chunk.byteLength !== Math.min(CHUNK_SIZE, transfer.size - received) ||
+        (transfer.writable && received + chunk.byteLength - transfer.bytes > DISK_WINDOW + CHUNK_SIZE)) {
+      this._fail(transfer, 'The received data did not match the file offer.', true);
+      return;
+    }
+
+    transfer.chunks.push(chunk);
+    if (transfer.writable) {
+      transfer.received += chunk.byteLength;
+      transfer.lastActivity = Date.now();
+      void this._flushDisk(transfer);
+      return;
+    }
+    this._progress(transfer, chunk.byteLength);
+    if (transfer.bytes === transfer.size && this._transfers.get(id) === transfer) this._finishDownload(transfer);
+  }
+
+  async _sendData(transfer) {
+    const { id, file, connection } = transfer;
+    const header = encoder.encode(id);
+    let block = new Uint8Array();
+    let blockStart = 0;
+    try {
+      while (transfer.bytes < transfer.size && this._transfers.get(id) === transfer) {
+        while ((connection.fileChannelBufferedAmount > BACKPRESSURE_THRESHOLD ||
+            (transfer.disk && transfer.bytes - transfer.acknowledged >= DISK_WINDOW)) &&
+            this._transfers.get(id) === transfer) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        if (this._transfers.get(id) !== transfer) return;
+        const offset = transfer.bytes;
+        if (offset >= blockStart + block.byteLength) {
+          blockStart = offset;
+          block = new Uint8Array(await file.slice(offset, offset + CHUNK_SIZE * 64).arrayBuffer());
+          if (this._transfers.get(id) !== transfer) return;
+        }
+        const chunk = block.subarray(offset - blockStart, offset - blockStart + CHUNK_SIZE);
+
+        const frame = new Uint8Array(HEADER_SIZE + chunk.byteLength);
+        frame.set(header);
+        new DataView(frame.buffer).setBigUint64(ID_LENGTH, BigInt(offset));
+        frame.set(chunk, HEADER_SIZE);
+        if (!connection.sendFileData(frame.buffer)) throw new Error('File channel closed');
+        this._progress(transfer, chunk.byteLength);
+      }
+    } catch {
+      if (this._transfers.get(id) === transfer) this._fail(transfer, 'Could not send the file.', true);
+    }
+  }
+
+  async _flushDisk(transfer) {
+    if (transfer.writing || transfer.committing) return;
+    const { id, writable } = transfer;
+    transfer.writing = true;
+    try {
+      while (this._transfers.get(id) === transfer &&
+          (transfer.received - transfer.bytes >= DISK_BATCH || transfer.received === transfer.size)) {
+        const batch = new Uint8Array(transfer.received - transfer.bytes);
+        let offset = 0;
+        for (const chunk of transfer.chunks.splice(0)) {
+          batch.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        if (batch.byteLength) await writable.write(batch);
+        if (this._transfers.get(id) !== transfer) return;
+        if (batch.byteLength) this._progress(transfer, batch.byteLength);
+        if (transfer.bytes === transfer.size) {
+          transfer.committing = true;
+          await writable.close();
+          if (this._transfers.get(id) !== transfer) return;
+          this._send(transfer, MSG.FILE_COMPLETE);
+          this._finish(transfer, 'complete', { savedToDisk: true });
+          return;
+        }
+        this._send(transfer, MSG.FILE_ACK, { offset: transfer.bytes });
+      }
+    } catch {
+      if (this._transfers.get(id) === transfer) this._fail(transfer, 'Could not save this file. Check free disk space and try again.', true);
+    } finally {
+      transfer.writing = false;
+    }
+  }
+
+  _finishDownload(transfer) {
+    const { id, size, type, chunks } = transfer;
+    let blob;
+    try {
+      blob = new Blob(chunks, { type });
+    } catch {
+      this._fail(transfer, 'Could not prepare the download.', true);
+      return;
+    }
+    const download = { size };
+    this._downloads.set(id, download);
+    const release = () => {
+      if (this._downloads.get(id) === download) this._downloads.delete(id);
     };
-
-    this._incoming.set(transfer.id, transfer);
-
-    this.emit('transfer:offer', {
-      id: transfer.id,
-      peerId,
-      name: payload.name,
-      size: payload.size,
-      type: payload.type,
-    });
+    this._send(transfer, MSG.FILE_COMPLETE);
+    this._finish(transfer, 'complete', { blob, release });
   }
 
-  acceptFile(transferId) {
-    const transfer = this._incoming.get(transferId);
-    if (!transfer) return;
+  _send(transfer, type, payload) {
+    try {
+      return transfer.connection.sendFileMessage(type, { transferId: transfer.id, ...payload });
+    } catch {
+      return false;
+    }
+  }
+
+  _details({ id, peerId, name, size, type, direction }) {
+    return { id, peerId, name, size, type, direction };
+  }
+
+  _start(transfer) {
+    transfer.queued = false;
     transfer.startTime = Date.now();
-    transfer.connection.sendFileMessage(MSG.FILE_ACCEPT, { transferId });
-    this.emit('transfer:started', {
-      id: transferId,
-      peerId: transfer.peerId,
-      name: transfer.name,
-      size: transfer.size,
-      direction: 'in',
-    });
+    transfer.lastProgress = transfer.startTime;
+    this._watch(transfer, IDLE_TIMEOUT, 'The file transfer stopped responding.');
+    this.emit('transfer:started', this._details(transfer));
   }
 
-  rejectFile(transferId) {
-    const transfer = this._incoming.get(transferId);
-    if (!transfer) return;
-    transfer.connection.sendFileMessage(MSG.FILE_REJECT, { transferId });
-    this._incoming.delete(transferId);
+  _watch(transfer, timeout, reason) {
+    clearTimeout(transfer.timer);
+    transfer.lastActivity = Date.now();
+    const check = () => {
+      const remaining = timeout - (Date.now() - transfer.lastActivity);
+      if (remaining > 0) transfer.timer = setTimeout(check, remaining);
+      else this._fail(transfer, reason, true);
+    };
+    transfer.timer = setTimeout(check, timeout);
   }
 
-  handleFileData(peerId, data) {
-    let transfer = null;
-    for (const t of this._incoming.values()) {
-      if (t.peerId === peerId) { transfer = t; break; }
-    }
-    if (!transfer) return;
-
-    transfer.chunks.push(data);
-    transfer.chunksReceived++;
-
+  _progress(transfer, bytes) {
+    transfer.bytes += bytes;
+    const now = Date.now();
+    transfer.lastActivity = now;
+    if (transfer.bytes < transfer.size && now - transfer.lastProgress < 100) return;
+    transfer.lastProgress = now;
+    const elapsed = (now - transfer.startTime) / 1000;
     this.emit('transfer:progress', {
-      id: transfer.id,
-      peerId: transfer.peerId,
-      direction: 'in',
-      progress: transfer.chunksReceived / transfer.chunksTotal,
-      speed: this._calcSpeed(transfer),
+      ...this._details(transfer),
+      progress: transfer.bytes / transfer.size,
+      speed: elapsed > 0 ? transfer.bytes / elapsed : 0,
     });
-
-    if (transfer.chunksReceived >= transfer.chunksTotal) {
-      const blob = new Blob(transfer.chunks, { type: transfer.type });
-      transfer.chunks = [];
-
-      this._incoming.delete(transfer.id);
-
-      this.emit('transfer:complete', {
-        id: transfer.id,
-        peerId: transfer.peerId,
-        direction: 'in',
-        name: transfer.name,
-        blob,
-      });
-
-      this._downloadBlob(blob, transfer.name);
-    }
   }
 
-  handleFileAck(transferId) {
-    const transfer = this._outgoing.get(transferId);
-    if (transfer) this._sendNextBlock(transfer);
+  _fail(transfer, reason, notify = false) {
+    if (notify) this._send(transfer, MSG.FILE_CANCEL, { failed: true });
+    this._finish(transfer, 'failed', { reason, file: transfer.file });
   }
 
-  cancelTransfer(transferId) {
-    const out = this._outgoing.get(transferId);
-    if (out) {
-      out.cancelled = true;
-      out.connection.sendFileMessage(MSG.FILE_CANCEL, { transferId });
-      this._outgoing.delete(transferId);
-    }
-    const inc = this._incoming.get(transferId);
-    if (inc) {
-      inc.connection.sendFileMessage(MSG.FILE_CANCEL, { transferId });
-      this._incoming.delete(transferId);
-    }
-    this.emit('transfer:cancelled', { id: transferId });
-  }
-
-  _calcSpeed(transfer) {
-    const elapsed = (Date.now() - transfer.startTime) / 1000;
-    if (elapsed === 0) return 0;
-    const chunks = transfer.chunksSent || transfer.chunksReceived || 0;
-    return (chunks * CHUNK_SIZE) / elapsed;
-  }
-
-  _downloadBlob(blob, name) {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  _finish(transfer, status, extra) {
+    clearTimeout(transfer.timer);
+    this._transfers.delete(transfer.id);
+    if (transfer.writable && status !== 'complete') void transfer.writable.abort().catch(() => {});
+    this.emit(`transfer:${status}`, { ...this._details(transfer), ...extra });
   }
 }

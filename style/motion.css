@@ -1,0 +1,10 @@
+@media (prefers-reduced-motion: no-preference) {
+  .btn, .input-field, .file-drop-zone { transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .transfer-item[data-state='offer'] { animation: offer-arrival 180ms var(--ease); }
+}
+
+@keyframes offer-arrival {
+  from { opacity: .7; }
+  to { opacity: 1; }
+}

@@ -1,125 +1,97 @@
 import { el, mount } from '../render.js';
-import { getIdentity, updateIdentity, getInitial } from '../../utils/identity.js';
+import { icon } from '../icons.js';
+import { getIdentity, getInitial, updateIdentity } from '../../utils/identity.js';
+import { ROOM_CODE_LENGTH, isRoomCode } from '../../core/room-code.js';
 
-export function renderLanding(app, { onCreateRoom, onJoinRoom }) {
-  const identity = getIdentity();
-
-  const joinInput = el('input', {
-    className: 'input-field input-field-code',
-    placeholder: 'ABCDE',
-    maxlength: '5',
-    id: 'join-code-input',
-  });
-
+export function renderLanding(app, { onCreateRoom, onJoinRoom, onCancel, pending, error, code }) {
   const nameInput = el('input', {
-    className: 'input-field',
-    value: identity.name,
-    id: 'name-input',
-    style: { fontSize: 'var(--text-sm)' },
+    id: 'name-input', className: 'input-field', maxlength: 40, value: getIdentity().name,
+    autocomplete: 'nickname',
   });
-
-  nameInput.addEventListener('change', () => {
-    const newName = nameInput.value.trim();
-    if (newName) updateIdentity({ name: newName });
+  const selfMark = el('span', { className: 'connection-self' }, getInitial(nameInput.value));
+  const codeInput = el('input', {
+    id: 'join-code-input', className: 'input-field code-input', maxlength: ROOM_CODE_LENGTH,
+    placeholder: 'ABC23', value: code || '', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false',
   });
+  const notice = el('p', { className: 'form-notice', role: 'status' }, error || pending || '');
+  if (error) notice.dataset.state = 'error';
+  const feedback = el('div', { className: 'entry-feedback' }, notice,
+    pending ? el('button', { type: 'button', className: 'btn btn-ghost', onClick: onCancel }, 'Cancel') : null,
+  );
+  feedback.hidden = !error && !pending;
 
-  joinInput.addEventListener('input', () => {
-    joinInput.value = joinInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  });
-
-  const handleJoin = () => {
-    const code = joinInput.value.trim();
-    if (code.length >= 4) onJoinRoom(code);
+  const saveName = () => {
+    nameInput.value = updateIdentity({ name: nameInput.value }).name;
+    selfMark.textContent = getInitial(nameInput.value);
   };
-
-  joinInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') handleJoin();
+  nameInput.addEventListener('input', () => { selfMark.textContent = getInitial(nameInput.value.trim()); });
+  nameInput.addEventListener('change', saveName);
+  codeInput.addEventListener('input', () => {
+    codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    codeInput.removeAttribute('aria-invalid');
+    feedback.hidden = true;
   });
 
-  const view = el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', padding: 'var(--space-xl)' } },
-    el('div', { style: { maxWidth: '460px', width: '100%' } },
-      el('div', { className: 'animate-scale-in', style: { textAlign: 'center', marginBottom: 'var(--space-3xl)' } },
-        el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 'var(--space-md)', marginBottom: 'var(--space-lg)' } },
-          el('div', {
-            style: {
-              width: '52px', height: '52px',
-              background: 'linear-gradient(135deg, var(--color-accent), var(--color-cyan))',
-              borderRadius: 'var(--radius-lg)',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: '24px',
-              boxShadow: 'var(--shadow-glow-accent)',
-            },
-          }, '🪢'),
-          el('h1', { style: { fontSize: 'var(--text-4xl)', background: 'linear-gradient(135deg, var(--color-text-primary), var(--color-accent))', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' } }, 'Knot'),
-        ),
-        el('p', { style: { color: 'var(--color-text-secondary)', fontSize: 'var(--text-lg)', fontWeight: 'var(--weight-light)' } },
-          'Connect. Stream. Share.'
-        ),
-        el('p', { style: { color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)', marginTop: 'var(--space-xs)' } },
-          'Peer-to-peer. No servers in the data path.'
-        ),
-      ),
+  const create = el('button', { type: 'button', className: 'btn btn-primary', id: 'create-room-btn', onClick: () => {
+    saveName();
+    onCreateRoom();
+  } }, icon('plus'), 'Create room');
+  const join = el('button', { type: 'submit', className: 'btn btn-secondary', id: 'join-btn' }, 'Join', icon('arrow'));
+  for (const control of [nameInput, codeInput, create, join]) control.disabled = Boolean(pending);
 
-      el('div', { className: 'card card-interactive animate-slide-up stagger-1', style: { marginBottom: 'var(--space-md)', cursor: 'pointer' }, onClick: onCreateRoom, id: 'create-room-card' },
-        el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--space-md)' } },
-          el('div', {
-            style: {
-              width: '48px', height: '48px', borderRadius: 'var(--radius-md)',
-              background: 'linear-gradient(135deg, var(--color-accent), #5b21b6)',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: '22px', flexShrink: '0',
-            },
-          }, el('i', { className: 'ph ph-plus', style: { color: 'white' } })),
-          el('div', {},
-            el('div', { style: { fontWeight: 'var(--weight-semibold)', fontSize: 'var(--text-base)', marginBottom: '2px' } }, 'Create a Room'),
-            el('div', { style: { color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)' } }, 'Start hosting and invite others to join'),
-          ),
-          el('i', { className: 'ph ph-arrow-right', style: { color: 'var(--color-text-muted)', fontSize: '20px', marginLeft: 'auto' } }),
-        ),
+  const form = el('form', { className: 'entry-form', noValidate: '', onSubmit: (event) => {
+    event.preventDefault();
+    if (!isRoomCode(codeInput.value)) {
+      codeInput.setAttribute('aria-invalid', 'true');
+      notice.dataset.state = 'error';
+      notice.textContent = `Enter the ${ROOM_CODE_LENGTH}-character code from your host.`;
+      feedback.hidden = false;
+      codeInput.focus();
+      return;
+    }
+    saveName();
+    onJoinRoom(codeInput.value);
+  } },
+    el('div', { className: 'entry-start' },
+      el('div', { className: 'entry-field' },
+        el('label', { for: 'name-input' }, 'Display name'),
+        nameInput,
       ),
-
-      el('div', { className: 'card animate-slide-up stagger-2' },
-        el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--space-md)', marginBottom: 'var(--space-lg)' } },
-          el('div', {
-            style: {
-              width: '48px', height: '48px', borderRadius: 'var(--radius-md)',
-              background: 'rgba(6, 182, 212, 0.15)', border: '1px solid rgba(6, 182, 212, 0.2)',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              fontSize: '22px', flexShrink: '0',
-            },
-          }, el('i', { className: 'ph ph-link', style: { color: 'var(--color-cyan)' } })),
-          el('div', {},
-            el('div', { style: { fontWeight: 'var(--weight-semibold)', fontSize: 'var(--text-base)', marginBottom: '2px' } }, 'Join a Room'),
-            el('div', { style: { color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)' } }, 'Enter a room code to connect'),
-          ),
-        ),
-        el('div', { style: { display: 'flex', gap: 'var(--space-sm)' } },
-          joinInput,
-          el('button', { className: 'btn btn-primary', onClick: handleJoin, id: 'join-btn', style: { flexShrink: '0' } },
-            el('i', { className: 'ph ph-arrow-right' }),
-            'Join'
-          ),
-        ),
-      ),
-
-      el('div', { className: 'card animate-slide-up stagger-3', style: { marginTop: 'var(--space-md)' } },
-        el('div', { style: { display: 'flex', alignItems: 'center', gap: 'var(--space-md)' } },
-          el('div', { className: 'avatar', style: { backgroundColor: identity.color } }, getInitial(identity.name)),
-          el('div', { style: { flex: '1', minWidth: '0' } },
-            el('div', { style: { fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginBottom: '4px' } }, 'Your identity'),
-            nameInput,
-          ),
-        ),
-      ),
-
-      el('div', { style: { textAlign: 'center', marginTop: 'var(--space-2xl)', color: 'var(--color-text-muted)', fontSize: 'var(--text-xs)' } },
-        el('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 'var(--space-xs)' } },
-          el('i', { className: 'ph ph-shield-check' }),
-          'End-to-end encrypted via WebRTC DTLS-SRTP',
-        ),
-      ),
-    )
+      create,
+    ),
+    el('div', { className: 'entry-field entry-join-field' },
+      el('label', { for: 'join-code-input' }, 'Room code'),
+      el('div', { className: 'entry-join' }, codeInput, join),
+    ),
+    feedback,
   );
 
-  mount(app, view);
+  mount(app, el('div', { className: 'landing-shell' },
+    el('header', { className: 'topbar' },
+      el('div', { className: 'brand' }, el('img', { src: '/knot.svg', alt: '', width: 24, height: 24 }), 'Knot'),
+    ),
+    el('main', { className: 'landing-main' },
+      el('div', { className: 'entry-heading' },
+        el('h1', {}, 'Share a room'),
+        el('p', {}, 'Send files and watch videos with the people you invite.'),
+      ),
+      el('div', { className: 'entry-layout' },
+        form,
+        el('aside', { className: 'room-guide', 'aria-labelledby': 'room-guide-title' },
+          el('h2', { id: 'room-guide-title' }, 'Inside a room'),
+          el('div', { className: 'connection-map', 'aria-hidden': 'true' },
+            el('div', { className: 'connection-point' }, selfMark, el('span', {}, 'You')),
+            el('div', { className: 'connection-point connection-room' },
+              el('span', {}, el('img', { src: '/knot.svg', alt: '', width: 23, height: 23 })), el('span', {}, 'Room')),
+            el('div', { className: 'connection-point' }, el('span', {}, icon('people')), el('span', {}, 'Guests')),
+          ),
+          el('dl', { className: 'room-guide-details' },
+            el('div', {}, icon('link'), el('dt', {}, 'Invite'), el('dd', {}, 'Send a link or a five-character code.')),
+            el('div', {}, icon('file'), el('dt', {}, 'Share'), el('dd', {}, 'Offer files to one person or everyone.')),
+            el('div', {}, icon('video'), el('dt', {}, 'Watch'), el('dd', {}, 'The host plays a video for the room.')),
+          ),
+        ),
+      ),
+    ),
+  ));
 }
