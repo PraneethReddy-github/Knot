@@ -47,10 +47,13 @@ No account and no install. Create a room, send the link, and start sharing.
 ## How it works
 
 ```mermaid
-flowchart LR
-  A[Host browser] <-->|Files and video over encrypted WebRTC| B[Guest browser]
-  A <-.->|Room presence and connection setup| S[Signaling server]
-  B <-.->|Room presence and connection setup| S
+flowchart TB
+  S[Signaling server]
+  A[Host browser]
+  B[Guest browser]
+  S <-.->|Connection setup| A
+  S <-.->|Connection setup| B
+  A <-->|Files and video| B
 ```
 
 The signaling server introduces the browsers to each other. Files and video do not pass through it. If two browsers cannot connect directly, an optional TURN relay can forward the encrypted traffic.
