@@ -1,12 +1,74 @@
+<div align="center">
+
+<img src="docs/logo.svg" alt="Knot logo" width="96">
+
 # Knot
 
-Knot is a browser-based room for sharing files and watching a video together. Create a room, then share its invite link or five-character code. Anyone with the invite can join while the room is open.
+**Share files and watch videos together, straight from one browser to another.**
+
+No account and no install. Create a room, send the link, and start sharing.
+
+[**Open Knot**](https://viaknot.web.app) · [Run locally](#run-locally) · [How it works](#how-it-works) · [About me](#about-me)
+
+![Node.js 20.19+ or 22.12+](https://img.shields.io/badge/Node.js-20.19%2B_%7C_22.12%2B-d3ed8f?style=flat-square&labelColor=171b18)
+![Vanilla JavaScript](https://img.shields.io/badge/JavaScript-no_framework-d3ed8f?style=flat-square&labelColor=171b18)
+![WebRTC](https://img.shields.io/badge/WebRTC-peer_to_peer-d3ed8f?style=flat-square&labelColor=171b18)
+
+</div>
+
+![A Knot room with three people watching a video together](docs/screenshots/room.png)
+
+## What it does
+
+- **Watch together.** The host plays a video and everyone in the room sees the same stream. Late guests join wherever it is.
+- **Send files directly.** Offer files to one person or the whole room. Each person accepts or declines for themselves.
+- **Move big batches.** Queue hundreds of photos at once. Desktop Chrome and Edge can save them all to one folder, with files up to 16 GiB each.
+- **Recover from failures.** When a connection drops, **Retry failed** resends only the files that did not make it.
+- **Use your own libraries.** Play videos from Jellyfin or share photos from Immich.
+- **Join from a phone.** The room adapts to small screens, and rooms hold up to eight people.
+
+## Screenshots
+
+**Transfers.** Accept files one by one or all together, then download them individually or as a ZIP.
+
+![Incoming offers, a transfer in progress, and finished downloads](docs/screenshots/transfers.png)
+
+<table>
+  <tr>
+    <th>Create or join a room</th>
+    <th>On a phone</th>
+  </tr>
+  <tr>
+    <td width="72%"><img src="docs/screenshots/landing.png" alt="Start screen with a display name, a Create room button, and a room code field"></td>
+    <td width="28%"><img src="docs/screenshots/phone.png" alt="A Knot room on a phone-sized screen"></td>
+  </tr>
+</table>
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Host browser] <-->|Files and video over encrypted WebRTC| B[Guest browser]
+  A <-.->|Room presence and connection setup| S[Signaling server]
+  B <-.->|Room presence and connection setup| S
+```
+
+The signaling server introduces the browsers to each other. Files and video do not pass through it. If two browsers cannot connect directly, an optional TURN relay can forward the encrypted traffic.
+
+| Part | Built with |
+| --- | --- |
+| Interface | Vanilla JavaScript and CSS, bundled with Vite |
+| Files and video | WebRTC data channels and media streams |
+| Signaling | Node.js and [`ws`](https://github.com/websockets/ws) |
+| Tests | Node's test runner, plus Playwright for browser tests |
 
 ## Run locally
 
 Use Node.js 20.19+ on the 20.x line, or Node.js 22.12+.
 
 ```sh
+git clone https://github.com/PraneethReddy-github/Knot.git
+cd Knot
 npm ci
 npm run dev
 ```
@@ -56,3 +118,14 @@ npm run test:media
 ```
 
 The browser suite checks multi-recipient delivery, concurrent files, and retry after cutting a guest’s local WebRTC and signaling connections. The optional large run writes and verifies a 3 GiB file. Headless Chrome substitutes its origin-private disk writer for the native save dialog. The media test uses local Jellyfin and Immich API fixtures.
+
+## About me
+
+I'm **P Praneeth Reddy**, a developer based in Bangalore. I made Knot.
+
+> Building things. Breaking things. Learning why.
+
+- Portfolio: [praneethreddydev.web.app](https://praneethreddydev.web.app)
+- GitHub: [@PraneethReddy-github](https://github.com/PraneethReddy-github)
+
+Found a bug or have an idea? [Open an issue](https://github.com/PraneethReddy-github/Knot/issues).
